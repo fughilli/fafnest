@@ -278,17 +278,19 @@ impl Problem {
 // ------------------------------------------------------------------ CPU evaluator (reference + fallback)
 
 #[inline]
-fn row_hits(occ: &[u32], orow: usize, masks: &[u32], mrow: usize, mw: usize, s: u32) -> bool {
+/// The first cell (counted from word orow) where the shifted mask row meets an occupied cell, if any.
+fn row_hits(occ: &[u32], orow: usize, masks: &[u32], mrow: usize, mw: usize, s: u32) -> Option<usize> {
     let mut prev = 0u32;
     for k in 0..=mw {
         let mk = if k < mw { masks[mrow + k] } else { 0 };
         let sh = if s != 0 { (mk << s) | (prev >> (32 - s)) } else { mk };
         prev = mk;
-        if sh & occ[orow + k] != 0 {
-            return true;
+        let hit = sh & occ[orow + k];
+        if hit != 0 {
+            return Some(k * 32 + hit.trailing_zeros() as usize);
         }
     }
-    false
+    None
 }
 
 /// First free cell at or after p in an occupancy row (row_len words); >= 32*row_len if none.
@@ -315,16 +317,19 @@ fn occupied(occ: &[u32], row: usize, p: usize) -> bool {
 }
 
 /// None if mask row j at x is collision-free; otherwise the next x worth testing: if the row's leftmost or
-/// rightmost pixel sits on an occupied run, every x until that run ends collides too.
+/// rightmost pixel sits on an occupied run, every x until that run ends collides too, and if the row is solid
+/// (no gaps between those pixels), so does every x until the first occupied run it meets ends (interior
+/// obstacles: a bore, an exclusion, a placed part).
 #[inline]
 fn row_check(pr: &Problem, occ: &[u32], row: usize, t: &[u32], j: usize, x: usize) -> Option<usize> {
     let (toff, mw, lroff, vh) = (t[0] as usize, t[3] as usize, t[9] as usize, t[1] as usize);
-    if !row_hits(occ, row + (x >> 5), &pr.masks, toff + j * mw, mw, (x & 31) as u32) {
-        return None;
-    }
+    let c = (x & !31) + row_hits(occ, row + (x >> 5), &pr.masks, toff + j * mw, mw, (x & 31) as u32)?;
     let ww = pr.ww as usize;
     let (l, r) = (pr.masks[lroff + j] as usize, pr.masks[lroff + vh + j] as usize);
     let mut nx = x + 1;
+    if pr.masks[lroff + 2 * vh + j] as usize == r - l + 1 {
+        nx = nx.max(next_free(occ, row, ww, c) - l);
+    }
     if occupied(occ, row, x + l) {
         nx = nx.max(next_free(occ, row, ww, x + l) - l);
     }

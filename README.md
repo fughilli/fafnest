@@ -106,7 +106,8 @@ parts overlapping. A failed check exits non-zero.
      starting from the mask row that collided last time. Two exact prunings do most of the work:
      a per-sheet-row table of the longest free run rejects whole rows when any mask row's longest solid run
      cannot fit, and when a mask row's end pixel lands on an occupied run the scan jumps past that run
-     (`countTrailingZeros` on the inverted word).
+     (`countTrailingZeros` on the inverted word). A solid mask row (no gaps) jumps past whichever occupied run
+     it meets first, so the scan also clears interior obstacles (a bore, an exclusion, a placed part) at once.
    - On an irregular sheet the same rule fills from the lowest free row up. A part with no free position on an
      empty sheet is dropped from the search; one that runs out of sheets (`--sheets`) is left unplaced, and an
      order's score counts unplaced area first, then sheets, then reach.
@@ -153,8 +154,8 @@ writes `lamp-search.mp4/.gif` (the best nest morphing between improvements, with
 - With `--holes`, every closed contour inside a part is treated as a hole; don't use it when parts carry
   closed engraving shapes.
 - All sheets of a run are the same stock; mixing offcuts of different shapes takes one run per offcut.
-- Interior obstacles (a bore, an exclusion in the middle of the sheet) slow the scan: the run-skipping only jumps
-  when a mask row's end pixel is blocked, so a row straddling an obstacle steps cell by cell.
+- Interior obstacles (a bore, an exclusion in the middle of the sheet) still slow the scan for parts whose mask
+  rows have gaps (hollow or strongly curved outlines): such a row straddling an obstacle steps cell by cell.
 - Placement is greedy bottom-left; trying more rotations is not always better (a tilted part can reach less
   far now and waste space later).
 

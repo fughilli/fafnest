@@ -24,7 +24,8 @@ const SEARCH: &str = r#"
 @group(0) @binding(7) var<storage, read_write> nsheets: array<u32>;
 @group(0) @binding(8) var<storage, read_write> loss: array<u32>;
 
-fn row_hits(orow: u32, mrow: u32, mw: u32, s: u32) -> bool {
+// first cell (counted from word orow) where the shifted mask row meets an occupied cell, else 0xffffffff
+fn row_hits(orow: u32, mrow: u32, mw: u32, s: u32) -> u32 {
     var prev = 0u;
     for (var k = 0u; k <= mw; k++) {
         var mk = 0u;
@@ -32,9 +33,10 @@ fn row_hits(orow: u32, mrow: u32, mw: u32, s: u32) -> bool {
         var sh = mk;
         if (s != 0u) { sh = (mk << s) | (prev >> (32u - s)); }
         prev = mk;
-        if ((sh & occ[orow + k]) != 0u) { return true; }
+        let hit = sh & occ[orow + k];
+        if (hit != 0u) { return k * 32u + countTrailingZeros(hit); }
     }
-    return false;
+    return 0xffffffffu;
 }
 
 fn next_free(row: u32, p: u32) -> u32 {
@@ -53,12 +55,15 @@ fn occupied(row: u32, p: u32) -> bool {
     return ((occ[row + (p >> 5u)] >> (p & 31u)) & 1u) != 0u;
 }
 
-// 0 if mask row j at x is free, else the next x worth testing (skips occupied runs under the row's end pixels)
+// 0 if mask row j at x is free, else the next x worth testing (skips occupied runs under the row's end pixels,
+// or under any of its pixels if the row is solid)
 fn row_check(row: u32, toff: u32, mw: u32, lroff: u32, h: u32, j: u32, x: u32) -> u32 {
-    if (!row_hits(row + (x >> 5u), toff + j * mw, mw, x & 31u)) { return 0u; }
+    let hit = row_hits(row + (x >> 5u), toff + j * mw, mw, x & 31u);
+    if (hit == 0xffffffffu) { return 0u; }
     let l = masks[lroff + j];
     let r = masks[lroff + h + j];
     var nx = x + 1u;
+    if (masks[lroff + 2u * h + j] == r - l + 1u) { nx = max(nx, next_free(row, (x & ~31u) + hit) - l); }
     if (occupied(row, x + l)) { nx = max(nx, next_free(row, x + l) - l); }
     if (occupied(row, x + r)) { nx = max(nx, next_free(row, x + r) - r); }
     return nx;
