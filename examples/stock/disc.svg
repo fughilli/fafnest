@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300mm" height="300mm" viewBox="0 0 300 300">
+  <!-- a 300 mm disc blank with a 60 mm bore: the outer circle is the sheet, the inner one a hole -->
+  <circle cx="150" cy="150" r="150" fill="none" stroke="black"/>
+  <circle cx="150" cy="150" r="30" fill="none" stroke="black"/>
+</svg>

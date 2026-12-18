@@ -5,4 +5,5 @@ pub mod geom;
 pub mod gpu;
 pub mod job;
 pub mod nest;
+pub mod stock;
 pub mod svg;

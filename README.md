@@ -43,6 +43,25 @@ fafnest gear.svg:10 bracket.svg:4 --sheet 24x12 --units in --spacing 0.04 --rota
 fafnest-gui examples/lamp/*.svg            # or start empty and drop SVGs on the window
 ```
 
+### Stock of any shape
+
+```sh
+# an L-shaped offcut: the outermost closed path of the SVG is the sheet, inner closed paths are holes
+fafnest examples/parts/tab.svg:12 examples/parts/star.svg:4 --sheet-svg examples/stock/l-sheet.svg -o out
+# a single disc blank with a bore; what doesn't fit on it is reported, not an error
+fafnest examples/parts/tab.svg:40 --sheet-svg examples/stock/disc.svg --sheets 1 --outline -o out
+# a rectangle that an earlier job already cut into
+fafnest examples/parts/gear.svg:2 examples/parts/tab.svg:8 --sheet 300x200 --exclude examples/stock/cut.svg -o out
+```
+
+The sheet SVG is read like a part SVG (same units handling) and defines the frame: placements and output sheets
+use its coordinates, so the result overlays the stock drawing. `--exclude` SVGs (repeatable, same frame as the
+sheet, or as the `--sheet WxH` rectangle with its corner at 0,0) add regions to keep clear: every closed path is
+filled, open paths block the cells they pass through. With `--sheets N` the nest uses at most N sheets (default:
+as many as needed), and copies that don't fit go into the `unplaced` list of `placements.json` with a warning;
+when none fit at all, the run exits non-zero. For an irregular stock, `placements.json` also carries the outline
+and exclusions (`stock.outline_mm`, `stock.exclude_mm`), and `--outline` draws them into the sheet SVGs.
+
 Each input SVG is one rigid part; `part.svg:N` places N copies. Output: `sheet-1.svg`, `sheet-2.svg`, ... plus
 `placements.json` (part, copy, sheet, rotation, and the 2×3 matrix applied to it, in mm). Units come from the
 SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--user-unit`).
@@ -50,7 +69,10 @@ SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--use
 | option | default | |
 |---|---|---|
 | `--sheet WxH`, `--units mm\|cm\|in` | mm | sheet size |
-| `--margin` | 3 mm | keep-out band along the sheet edges |
+| `--sheet-svg FILE` | | sheet of any shape (instead of `--sheet`): outermost closed path = outline, inner paths = holes |
+| `--exclude FILE` | | SVG of regions to keep clear (already cut, clamps, defects); repeatable |
+| `--sheets N` | any | use at most N sheets; copies that don't fit are reported as unplaced |
+| `--margin` | 3 mm | keep-out band along the sheet edges, holes and exclusions |
 | `--spacing` | 1 mm | minimum gap between parts (0 = parts may touch and share a kerf) |
 | `--res` | 0.5 mm | raster cell; smaller packs tighter and runs slower |
 | `--tolerance` | 0.25 mm | decimation tolerance of the nesting proxy |
@@ -61,7 +83,8 @@ SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--use
 | `--trace trace.json` | | record every improvement (for animations) |
 
 After nesting, the result is **checked on the full-resolution geometry** (curves flattened to 0.01 mm): every
-part inside the margins and no two parts overlapping. A failed check exits non-zero.
+part inside the margins (at least `margin` from the sheet outline and from every hole and exclusion) and no two
+parts overlapping. A failed check exits non-zero.
 
 ## How it works
 
@@ -71,7 +94,11 @@ part inside the margins and no two parts overlapping. A failed check exits non-z
    contours plus every pixel any edge passes through (exact supercover), then grown by `tolerance` so it covers
    the full-resolution part. A second copy grown by `spacing` is what gets stamped into the sheet, so neighbours
    keep the gap exactly. Rotations with identical masks are dropped.
-3. **Place.** Parts go down one at a time. For the next part, every rotation and every grid position is a
+3. **Stock.** Each sheet's occupancy grid starts from the stock: a cell is free only if it lies wholly inside the
+   outline and outside every exclusion. Cells only partly inside are occupied, and the margin is applied by growing
+   the outside and the exclusions with the same exact dilation as the part masks, so the raster never admits a
+   position the full-resolution check would reject. A plain `--sheet WxH` starts empty, as before.
+4. **Place.** Parts go down one at a time. For the next part, every rotation and every grid position is a
    candidate; the winner is first-fit over sheets, then lowest reach (row + height), then leftmost.
    - *Python:* the collision test for all positions at once is a cross-correlation of the sheet's occupancy grid
      with the part mask, computed with real FFTs; zero entries are free positions.
@@ -80,10 +107,13 @@ part inside the margins and no two parts overlapping. A failed check exits non-z
      a per-sheet-row table of the longest free run rejects whole rows when any mask row's longest solid run
      cannot fit, and when a mask row's end pixel lands on an occupied run the scan jumps past that run
      (`countTrailingZeros` on the inverted word).
-4. **Search part orders.** A (μ+λ) evolution: a population of orders is nested in one batch, the best few are
+   - On an irregular sheet the same rule fills from the lowest free row up. A part with no free position on an
+     empty sheet is dropped from the search; one that runs out of sheets (`--sheets`) is left unplaced, and an
+     order's score counts unplaced area first, then sheets, then reach.
+5. **Search part orders.** A (μ+λ) evolution: a population of orders is nested in one batch, the best few are
    mutated (swaps, moves, reversals) into the next generation. Generation size adapts so a generation takes about
    a second, so big jobs still iterate.
-5. **Export.** Each part's original SVG elements go into the sheet under `matrix(placement × viewBox scale)`, with
+6. **Export.** Each part's original SVG elements go into the sheet under `matrix(placement × viewBox scale)`, with
    ids prefixed per copy so `url(#...)` references don't collide.
 
 ### GPU
@@ -93,7 +123,9 @@ memory, and one command buffer per generation holds three dispatches per placeme
 workgroup per order × rotation sweeps rows top-down, lanes scan x with the same prunings, early exit against the
 best key so far, `atomicMin` on a packed 32-bit key), `stamp` (ORs the winner's spacing mask into the grid) and
 `runs` (refreshes the free-run table of the touched rows). There is no CPU round trip until the generation is
-done. `--verify-gpu` checks that GPU and CPU give identical keys for random orders.
+done. `--verify-gpu` checks that GPU and CPU give identical keys for random orders. For an irregular stock, one
+extra `init` dispatch per generation copies the empty sheet's blocked cells and free-run table into every sheet
+(in place of clearing them); the search kernels are unchanged.
 
 Honest numbers: this greedy, branchy search suits CPUs well, and on an M4 the GPU alone (~1200 nests/s) is
 slower than the ten CPU cores (~2000 nests/s). The default hybrid mode splits every generation between both,
@@ -120,6 +152,9 @@ writes `lamp-search.mp4/.gif` (the best nest morphing between improvements, with
 - CSS class names in `<style>` blocks are not namespaced per part.
 - With `--holes`, every closed contour inside a part is treated as a hole; don't use it when parts carry
   closed engraving shapes.
+- All sheets of a run are the same stock; mixing offcuts of different shapes takes one run per offcut.
+- Interior obstacles (a bore, an exclusion in the middle of the sheet) slow the scan: the run-skipping only jumps
+  when a mask row's end pixel is blocked, so a row straddling an obstacle steps cell by cell.
 - Placement is greedy bottom-left; trying more rotations is not always better (a tilted part can reach less
   far now and waste space later).
 
@@ -128,7 +163,8 @@ writes `lamp-search.mp4/.gif` (the best nest morphing between improvements, with
 - `rust/`: the `fafnest` and `fafnest-gui` crate (library + binaries).
 - `fafnest/`: the Python reference package (`python -m fafnest` / `fafnest-py`).
 - `examples/lamp/`: 21 laser-cut parts of a braided-coil lamp (cut red, engrave blue). `examples/make_parts.py`
-  generates synthetic test parts.
+  generates synthetic test parts. `examples/stock/`: an L-shaped sheet, a disc blank with a bore, and the cut
+  regions of a used 300 × 200 mm sheet.
 - `tools/animate.py`: trace → MP4/GIF.
 
 MIT licensed.

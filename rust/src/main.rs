@@ -17,8 +17,17 @@ struct Args {
     #[arg(short, long, default_value = "nested")]
     out: String,
     /// Sheet size WxH, e.g. 600x400
-    #[arg(long)]
-    sheet: String,
+    #[arg(long, required_unless_present = "sheet_svg", conflicts_with = "sheet_svg")]
+    sheet: Option<String>,
+    /// Sheet of any shape: the outermost closed path of this SVG is the outline, inner paths are holes
+    #[arg(long, value_name = "FILE")]
+    sheet_svg: Option<String>,
+    /// SVG of regions to keep clear (already cut, clamps, defects), in the sheet's frame; repeatable
+    #[arg(long, value_name = "FILE")]
+    exclude: Vec<String>,
+    /// Use at most N sheets; copies that don't fit are reported as unplaced
+    #[arg(long, value_name = "N")]
+    sheets: Option<u32>,
     /// Units of --sheet/--margin/--spacing/--res/--tolerance: mm, cm or in
     #[arg(long, default_value = "mm")]
     units: String,
@@ -54,7 +63,7 @@ struct Args {
     /// Override: millimetres per SVG user unit in the inputs
     #[arg(long)]
     user_unit: Option<f64>,
-    /// Draw the sheet outline in the output (do not cut it!)
+    /// Draw the sheet outline and exclusions in the output (do not cut them!)
     #[arg(long)]
     outline: bool,
     /// Use only the CPU (all cores)
@@ -91,13 +100,22 @@ fn run(a: Args) -> Result<(), String> {
         "in" => 25.4,
         x => return Err(format!("unknown units {x}")),
     };
-    let dims: Vec<f64> =
-        a.sheet.to_lowercase().split('x').map(|v| v.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| "--sheet must look like 600x400")?;
-    if dims.len() != 2 {
-        return Err("--sheet must look like 600x400".into());
-    }
+    let sheet = match &a.sheet {
+        Some(v) => {
+            let dims: Vec<f64> =
+                v.to_lowercase().split('x').map(|v| v.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| "--sheet must look like 600x400")?;
+            if dims.len() != 2 {
+                return Err("--sheet must look like 600x400".into());
+            }
+            (dims[0] * u, dims[1] * u)
+        }
+        None => (0.0, 0.0),
+    };
     let s = Settings {
-        sheet: (dims[0] * u, dims[1] * u),
+        sheet,
+        sheet_svg: a.sheet_svg.clone(),
+        exclude: a.exclude.clone(),
+        max_sheets: a.sheets,
         margin: a.margin * u,
         spacing: a.spacing * u,
         res: a.res * u,
@@ -146,12 +164,17 @@ fn run(a: Args) -> Result<(), String> {
     let stop = AtomicBool::new(false);
     let best = nest::search(&pr, ev.as_mut(), s.time, s.seed, &stop, &mut |p| {
         if p.improved {
-            if p.best.score.0 != u64::MAX {
-                println!(
-                    "gen {} ({:.2}s, {} nests): {} sheet(s), last sheet used to {:.1} mm",
-                    p.generation, p.elapsed, p.evaluated, p.best.score.0, p.best.score.1 as f64 * pr.res + pr.margin
-                );
-            }
+            let sc = p.best.score;
+            let left = p.best.keys.iter().filter(|&&k| k == nest::NONE).count();
+            println!(
+                "gen {} ({:.2}s, {} nests): {} sheet(s), last sheet used to {:.1} mm{}",
+                p.generation,
+                p.elapsed,
+                p.evaluated,
+                sc.1,
+                sc.2 as f64 * pr.res + pr.origin[1],
+                if left > 0 { format!(", {left} cop{} unplaced", if left == 1 { "y" } else { "ies" }) } else { String::new() }
+            );
             if let Some(t) = trace.as_mut() {
                 t.record(&pr, p);
             }
@@ -160,9 +183,6 @@ fn run(a: Args) -> Result<(), String> {
     let secs = t0.elapsed().as_secs_f64();
     println!("{} nests ({:.0} nests/s) on {}", best.evaluated, best.evaluated as f64 / secs.max(1e-9), ev.name());
     drop(ev);
-    if best.score.0 == u64::MAX {
-        return Err("no order fit the parts on the sheets available".into());
-    }
     if let (Some(t), Some(path)) = (trace, &a.trace) {
         t.finish(path)?;
         println!("trace: {path}");
@@ -170,9 +190,16 @@ fn run(a: Args) -> Result<(), String> {
     for line in job::export(&pr, &best, &a.out, a.outline)? {
         println!("{line}");
     }
+    let missing = job::unplaced(&pr, &best);
+    if missing.len() == pr.items.len() {
+        return Err(format!("none of the {} copies fit on the sheet (listed as unplaced in {}/placements.json)", missing.len(), a.out));
+    }
+    if !missing.is_empty() {
+        warn(format!("{} of {} copies did not fit and are listed as unplaced in placements.json: {}", missing.len(), pr.items.len(), missing.join(", ")));
+    }
     if !a.no_check {
         job::check(&pr, &best)?;
-        println!("check: full-resolution geometry inside margins, no overlaps");
+        println!("check: full-resolution geometry inside the sheet margins and clear of exclusions, no overlaps");
     }
     Ok(())
 }

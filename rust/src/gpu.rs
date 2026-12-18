@@ -3,12 +3,14 @@
 //! workgroup per member x rotation sweeping rows top-down, rejecting rows by free-run length, scanning x with
 //! run skipping and early exit, atomicMin on the packed key), a `stamp` dispatch and a `runs` dispatch (ORs the winner's
 //! spacing mask into the grid; `runs` refreshes the touched rows' longest free run). No CPU round trip until the generation ends.
+//! Irregular stock (polygon sheets, exclusions) needs nothing special in these kernels: an `init` dispatch copies
+//! the empty sheet's blocked cells and free-run table into every sheet before the first step.
 
 use crate::nest::{Evaluator, Problem, NONE};
 use wgpu::util::DeviceExt;
 
 const COMMON: &str = r#"
-struct Params { step: u32, n_items: u32, W: u32, H: u32, WW: u32, S: u32, VMAX: u32, pop: u32 }
+struct Params { step: u32, n_items: u32, W: u32, H: u32, WW: u32, S: u32, VMAX: u32, pop: u32, base: u32, _p0: u32, _p1: u32, _p2: u32 }
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> masks: array<u32>;
 @group(0) @binding(2) var<storage, read> vtab: array<u32>;
@@ -219,6 +221,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Irregular stock: copy one empty sheet's occupancy (H rows of WW words at masks[base]) and loss (H words after
+/// it) into every sheet of every member.
+const INIT: &str = r#"
+@group(0) @binding(5) var<storage, read_write> occ: array<u32>;
+@group(0) @binding(6) var<storage, read_write> best: array<u32>;
+@group(0) @binding(7) var<storage, read_write> nsheets: array<u32>;
+@group(0) @binding(8) var<storage, read_write> loss: array<u32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let m = gid.z;
+    let sheet = gid.y;
+    if (m >= P.pop) { return; }
+    let n = P.H * P.WW;
+    let sbase = (m * P.S + sheet) * P.H;
+    for (var i = gid.x; i < n; i += nwg.x * 64u) { occ[sbase * P.WW + i] = masks[P.base + i]; }
+    for (var i = gid.x; i < P.H; i += nwg.x * 64u) { loss[sbase + i] = masks[P.base + n + i]; }
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -230,6 +252,8 @@ struct Params {
     s: u32,
     vmax: u32,
     pop: u32,
+    base: u32,
+    _pad: [u32; 3],
 }
 
 const STRIDE: u64 = 256;
@@ -241,6 +265,7 @@ pub struct Gpu<'a> {
     search: wgpu::ComputePipeline,
     stamp: wgpu::ComputePipeline,
     runs: wgpu::ComputePipeline,
+    init: wgpu::ComputePipeline,
     loss: wgpu::Buffer,
     bind: wgpu::BindGroup,
     params: wgpu::Buffer,
@@ -334,6 +359,7 @@ impl<'a> Gpu<'a> {
         let search = pipe(SEARCH, "search");
         let stamp = pipe(STAMP, "stamp");
         let runs = pipe(RUNS, "runs");
+        let fill = pipe(INIT, "init");
 
         use wgpu::BufferUsages as U;
         let init = |data: &[u32], label: &str| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(data), usage: U::STORAGE });
@@ -373,6 +399,7 @@ impl<'a> Gpu<'a> {
             search,
             stamp,
             runs,
+            init: fill,
             loss,
             bind,
             params,
@@ -403,7 +430,7 @@ impl Evaluator for Gpu<'_> {
         assert!(pop <= self.pop);
         let mut pbytes = vec![0u8; STRIDE as usize * n];
         for step in 0..n {
-            let p = Params { step: step as u32, n_items: n as u32, w: pr.w, h: pr.h, ww: pr.ww, s: self.smax, vmax: pr.vmax, pop: pop as u32 };
+            let p = Params { step: step as u32, n_items: n as u32, w: pr.w, h: pr.h, ww: pr.ww, s: self.smax, vmax: pr.vmax, pop: pop as u32, base: pr.base_off, _pad: [0; 3] };
             pbytes[step * STRIDE as usize..][..std::mem::size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&p));
         }
         self.queue.write_buffer(&self.params, 0, &pbytes);
@@ -412,12 +439,19 @@ impl Evaluator for Gpu<'_> {
         self.queue.write_buffer(&self.best, 0, bytemuck::cast_slice(&vec![NONE; pop * n]));
 
         let mut enc = self.device.create_command_encoder(&Default::default());
-        let occ_bytes = self.smax as u64 * pr.h as u64 * pr.ww as u64 * 4 * pop as u64;
-        enc.clear_buffer(&self.occ, 0, Some(occ_bytes));
+        if !pr.irregular {
+            let occ_bytes = self.smax as u64 * pr.h as u64 * pr.ww as u64 * 4 * pop as u64;
+            enc.clear_buffer(&self.occ, 0, Some(occ_bytes));
+            enc.clear_buffer(&self.loss, 0, Some(self.smax as u64 * pr.h as u64 * 4 * pop as u64));
+        }
         enc.clear_buffer(&self.nsheets, 0, Some(pop as u64 * 4));
-        enc.clear_buffer(&self.loss, 0, Some(self.smax as u64 * pr.h as u64 * 4 * pop as u64));
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
+            if pr.irregular {
+                pass.set_bind_group(0, &self.bind, &[0]);
+                pass.set_pipeline(&self.init);
+                pass.dispatch_workgroups((pr.h * pr.ww).div_ceil(64).min(65535), self.smax, pop as u32);
+            }
             let stamp_groups = pr.max_stamp_words.div_ceil(64).max(1);
             let runs_groups = pr.max_stamp_rows.div_ceil(64).max(1);
             for step in 0..n {
