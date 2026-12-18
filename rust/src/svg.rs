@@ -511,6 +511,8 @@ pub struct Part {
     pub root_matrix: M3,
     pub subpaths: Vec<Subpath>,
     pub skipped: BTreeSet<String>,
+    /// document size in mm (viewBox or width/height), if the SVG gives one
+    pub size: Option<P>,
     /// for export: root presentation attributes, namespace declarations, child element source, ids
     root_attrs: Vec<(String, String)>,
     ns_decls: Vec<(Option<String>, String)>,
@@ -541,12 +543,18 @@ impl Part {
         };
         let (tx, ty) = if vb.len() == 4 { (-vb[0], -vb[1]) } else { (0.0, 0.0) };
         let root_matrix = mul(&[[s.0, 0.0, 0.0], [0.0, s.1, 0.0], [0.0, 0.0, 1.0]], &translate3(tx, ty));
+        let size = if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 {
+            Some([vb[2] * s.0, vb[3] * s.1])
+        } else {
+            length_mm(root.attribute("width")).zip(length_mm(root.attribute("height"))).map(|(w, h)| [w, h])
+        };
 
         let mut part = Part {
             path: path.to_string(),
             root_matrix,
             subpaths: vec![],
             skipped: BTreeSet::new(),
+            size,
             root_attrs: root
                 .attributes()
                 .filter(|a| a.namespace().is_none() && PRESENTATION.contains(&a.name()))
@@ -658,16 +666,16 @@ fn matrix_attr(m: &M3) -> String {
 }
 
 /// items: (part, placement matrix in mm, label). Each part's original elements go verbatim into a <g> whose
-/// transform is placement * part.root_matrix.
-pub fn write_sheet(path: &str, w: f64, h: f64, items: &[(&Part, M3, String)], outline: bool) -> std::io::Result<()> {
+/// transform is placement * part.root_matrix. `sheet`: elements drawing the sheet (outline, exclusions), if any.
+pub fn write_sheet(path: &str, w: f64, h: f64, items: &[(&Part, M3, String)], sheet: Option<&str>) -> std::io::Result<()> {
     let mut s = String::new();
     let _ = writeln!(s, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
     let _ = writeln!(
         s,
         "<svg xmlns=\"{SVG_NS}\" xmlns:inkscape=\"{INKSCAPE_NS}\" version=\"1.1\" width=\"{w}mm\" height=\"{h}mm\" viewBox=\"0 0 {w} {h}\">"
     );
-    if outline {
-        let _ = writeln!(s, " <rect id=\"sheet\" x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"none\" stroke=\"#999\" stroke-width=\"0.2\"/>");
+    if let Some(d) = sheet {
+        s.push_str(d);
     }
     for (i, (part, m, label)) in items.iter().enumerate() {
         let _ = write!(s, " <g id=\"part{}\" inkscape:label=\"{}\" transform=\"{}\"", i + 1, esc(label), matrix_attr(&mul(m, &part.root_matrix)));

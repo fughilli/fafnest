@@ -311,6 +311,12 @@ class Part:
         if _tag(self.root) != "svg":
             raise ValueError("%s: not an SVG document" % path)
         self.root_matrix = self._root_matrix(user_unit_mm)
+        vb = [float(v) for v in NUM.findall(self.root.get("viewBox", ""))]
+        if len(vb) == 4 and vb[2] > 0 and vb[3] > 0:
+            self.size = (vb[2] * self.root_matrix[0, 0], vb[3] * self.root_matrix[1, 1])   # document size in mm
+        else:
+            w, h = length_mm(self.root.get("width")), length_mm(self.root.get("height"))
+            self.size = (w, h) if w and h else None
         self.subpaths = []
         self.skipped = set()
         self._walk(self.root, self.root_matrix, top=True)
@@ -381,12 +387,18 @@ def matrix_attr(M):
     return "matrix(%s)" % " ".join("%.9g" % v for v in (M[0, 0], M[1, 0], M[0, 1], M[1, 1], M[0, 2], M[1, 2]))
 
 
-def write_sheet(path, width_mm, height_mm, items, outline=False):
+def write_sheet(path, width_mm, height_mm, items, outline=False, stock=None):
     """items: [(Part, 3x3 placement matrix in mm, label)]. Each part's original elements are copied verbatim
-    into a <g> whose transform is placement @ part.root_matrix."""
+    into a <g> whose transform is placement @ part.root_matrix. outline: draw the sheet (the stock's outline and
+    exclusions for an irregular stock)."""
     root = ET.Element("{%s}svg" % SVG_NS, {"version": "1.1", "width": "%.6gmm" % width_mm, "height": "%.6gmm" % height_mm,
                                            "viewBox": "0 0 %.6g %.6g" % (width_mm, height_mm)})
-    if outline:
+    if outline and stock is not None and stock.irregular:
+        g = ET.SubElement(root, "{%s}g" % SVG_NS, {"id": "sheet", "fill": "none", "stroke": "#999", "stroke-width": "0.2"})
+        for pid, d, closed in stock.svg_paths():
+            extra = {"fill": "#999", "fill-opacity": "0.25"} if closed and pid != "sheet-outline" else {}
+            ET.SubElement(g, "{%s}path" % SVG_NS, dict(id=pid, d=d, **extra))
+    elif outline:
         ET.SubElement(root, "{%s}rect" % SVG_NS, {"id": "sheet", "x": "0", "y": "0", "width": "%.6g" % width_mm,
                                                   "height": "%.6g" % height_mm, "fill": "none", "stroke": "#999", "stroke-width": "0.2"})
     for i, (part, M, label) in enumerate(items):

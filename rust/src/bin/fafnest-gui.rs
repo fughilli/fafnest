@@ -170,24 +170,22 @@ fn spawn(specs: Vec<(String, usize)>, s: Settings, live: Arc<Mutex<Live>>, stop:
             l.evaluated = p.evaluated;
             l.elapsed = p.elapsed;
             l.engine = engine.clone();
-            if p.improved && p.best.score.0 != u64::MAX {
+            if p.improved {
                 l.placed = job::placements(&pr, p.best);
-                l.sheets = p.best.score.0;
+                l.sheets = p.best.score.1;
                 l.reach = job::sheet_reach(&pr, p.best).last().copied().unwrap_or(0.0);
             }
         });
         drop(ev);
         let mut l = live.lock().unwrap();
         l.running = false;
-        if best.score.0 == u64::MAX {
-            l.error = Some("no order fit the parts on the sheets available".into());
-        } else {
-            l.status = match job::check(&pr, &best) {
-                Ok(()) => "done: full-resolution check passed".into(),
-                Err(e) => e,
-            };
-            l.done = Some((pr, best));
-        }
+        let missing = job::unplaced(&pr, &best);
+        l.status = match job::check(&pr, &best) {
+            Ok(()) if missing.is_empty() => "done: full-resolution check passed".into(),
+            Ok(()) => format!("done: full-resolution check passed; did not fit: {}", missing.join(", ")),
+            Err(e) => e,
+        };
+        l.done = Some((pr, best));
     });
 }
 

@@ -23,13 +23,15 @@ path = "src/bin/fafnest-gui.rs"
 required-features = ["gui"]
 
 [features]
-default = ["gui"]
+default = ["gui", "gpu"]
 gui = ["dep:eframe", "dep:rfd", "dep:earcutr"]
+# the wgpu evaluator; without it (--no-default-features) fafnest is CPU-only and has no GPU dependencies
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 
 [dependencies]
-wgpu = "24"
-pollster = "0.4"
-bytemuck = { version = "1", features = ["derive"] }
+wgpu = { version = "24", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
 roxmltree = "0.20"
 rayon = "1.10"
 clap = { version = "4.5", features = ["derive"] }
