@@ -30,6 +30,7 @@ orders as it can in the time budget and keeps the best.
 ```sh
 # Rust CLI + GUI (stable Rust >= 1.86)
 cd rust && cargo install --path .          # installs fafnest and fafnest-gui
+cd rust && cargo install --path . --no-default-features   # CPU-only fafnest, no GPU or GUI dependencies
 
 # Python reference
 pip install ".[fast]"                      # numpy (+ scipy for faster FFTs)

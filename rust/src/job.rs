@@ -2,7 +2,7 @@
 
 use crate::nest::{self, Best, Evaluator, Problem, Shape, NONE};
 use crate::stock::Stock;
-use crate::{gpu, svg};
+use crate::svg;
 use rayon::prelude::*;
 use std::fmt::Write as _;
 
@@ -148,13 +148,20 @@ pub fn evaluator<'a>(pr: &'a Problem, smax: u32, s: &Settings, warn: &dyn Fn(Str
     if s.mode == Mode::Cpu {
         return cpu();
     }
-    match gpu::Gpu::new(pr, s.population, smax, s.lanes) {
+    #[cfg(feature = "gpu")]
+    match crate::gpu::Gpu::new(pr, s.population, smax, s.lanes) {
         Ok(g) if s.mode == Mode::Gpu => Box::new(g),
-        Ok(g) => Box::new(gpu::Hybrid { gpu: g, pr, smax, frac_gpu: 0.4 }),
+        Ok(g) => Box::new(crate::gpu::Hybrid { gpu: g, pr, smax, frac_gpu: 0.4 }),
         Err(e) => {
             warn(format!("{e}; falling back to the CPU"));
             cpu()
         }
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (smax, s.population, s.lanes);
+        warn("built without the gpu feature; using the CPU".into());
+        cpu()
     }
 }
 

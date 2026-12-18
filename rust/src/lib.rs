@@ -2,6 +2,7 @@
 //! original full-resolution curves.
 
 pub mod geom;
+#[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod job;
 pub mod nest;
