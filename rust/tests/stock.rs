@@ -110,3 +110,20 @@ fn sheet_svg_paths() {
     assert_eq!((a.w, a.h, a.origin), (b.w, b.h, b.origin));
     assert!(!b.irregular);
 }
+
+#[test]
+fn json_sheet_spec_round_trip() {
+    let st = Stock::from_json(&ex("stock/offcut.json")).unwrap();
+    assert_eq!((st.outline.len(), st.exclusions.len(), st.size), (5, 2, (420.0, 300.0)));
+    let s = Settings { sheet_json: Some(ex("stock/offcut.json")), ..settings() };
+    let specs = vec![(ex("parts/tab.svg"), 12), (ex("parts/gear.svg"), 2)];
+    let (pr, best) = nest(&specs, &s);
+    assert!(job::unplaced(&pr, &best).is_empty());
+    job::check(&pr, &best).unwrap();
+    // placements.json carries the stock; feeding it back gives the same stock
+    let out = std::env::temp_dir().join(format!("fafnest-json-{}", std::process::id()));
+    job::export(&pr, &best, out.to_str().unwrap(), true).unwrap();
+    let again = Stock::from_json(out.join("placements.json").to_str().unwrap()).unwrap();
+    assert_eq!((again.size, again.outline.len()), (st.size, st.outline.len()));
+    assert_eq!(again.exclusions.iter().map(|(p, c)| (p.len(), *c)).collect::<Vec<_>>(), st.exclusions.iter().map(|(p, c)| (p.len(), *c)).collect::<Vec<_>>());
+}

@@ -7,6 +7,7 @@
 //! masks use, so the raster never admits a position the full-resolution check would reject.
 
 use crate::geom::{self, Grid};
+use crate::json::Json;
 use crate::svg::{self, P};
 use std::fmt::Write as _;
 
@@ -59,6 +60,35 @@ impl Stock {
         }
         let size = part.size.unwrap_or([hi_x, hi_y]);
         Ok(Stock { size: (size[0].max(hi_x), size[1].max(hi_y)), outline, rect: false, exclusions: polys })
+    }
+
+    /// Stock from JSON: {"outline_mm": [[x, y], ...], "exclude_mm": [[[x, y], ...], ...], "lines_mm": [...],
+    /// "size_mm": [w, h]}; exclude_mm are polygons, lines_mm open polylines, both optional. A placements.json
+    /// from an earlier run works too (its "stock" and "sheet_mm").
+    pub fn from_json(path: &str) -> Result<Stock, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let top = Json::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+        let v = top.get("stock").unwrap_or(&top);
+        let bad = |what: &str| format!("{path}: {what} must be a list of [x, y] points");
+        let outline = ring(v.get("outline_mm").and_then(Json::points).ok_or_else(|| bad("outline_mm"))?);
+        if outline.len() < 3 {
+            return Err(format!("{path}: outline_mm needs at least 3 points"));
+        }
+        let mut exclusions = vec![];
+        for (key, closed) in [("exclude_mm", true), ("lines_mm", false)] {
+            if let Some(list) = v.get(key) {
+                for p in list.arr().ok_or_else(|| bad(key))? {
+                    exclusions.push((p.points().ok_or_else(|| bad(key))?, closed));
+                }
+            }
+        }
+        let (mut hi_x, mut hi_y) = (0.0f64, 0.0f64);
+        for q in &outline {
+            hi_x = hi_x.max(q[0]);
+            hi_y = hi_y.max(q[1]);
+        }
+        let size = v.get("size_mm").or(top.get("sheet_mm")).and_then(Json::point).unwrap_or([hi_x, hi_y]);
+        Ok(Stock { size: (size[0].max(hi_x), size[1].max(hi_y)), outline, rect: false, exclusions })
     }
 
     /// Add every path of an SVG (same frame as the sheet) as an exclusion.
@@ -232,10 +262,12 @@ impl Stock {
         s
     }
 
-    /// {"outline_mm": [[x, y], ...], "exclude_mm": [[[x, y], ...], ...]}
+    /// {"outline_mm": [[x, y], ...], "exclude_mm": [polygon, ...], "lines_mm": [open polyline, ...]}, as read by
+    /// `from_json`
     pub fn json(&self) -> String {
         let pts = |p: &[P]| format!("[{}]", p.iter().map(|q| format!("[{:.4}, {:.4}]", q[0], q[1])).collect::<Vec<_>>().join(", "));
-        format!("{{\"outline_mm\": {}, \"exclude_mm\": [{}]}}", pts(&self.outline), self.exclusions.iter().map(|(p, _)| pts(p)).collect::<Vec<_>>().join(", "))
+        let list = |closed: bool| self.exclusions.iter().filter(|(_, c)| *c == closed).map(|(p, _)| pts(p)).collect::<Vec<_>>().join(", ");
+        format!("{{\"outline_mm\": {}, \"exclude_mm\": [{}], \"lines_mm\": [{}]}}", pts(&self.outline), list(true), list(false))
     }
 }
 

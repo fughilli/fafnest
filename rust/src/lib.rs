@@ -5,6 +5,7 @@ pub mod geom;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod job;
+pub mod json;
 pub mod nest;
 pub mod stock;
 pub mod svg;

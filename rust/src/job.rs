@@ -21,6 +21,8 @@ pub struct Settings {
     pub sheet: (f64, f64),
     /// SVG whose outermost closed path is the sheet outline; its other paths are exclusions
     pub sheet_svg: Option<String>,
+    /// JSON sheet spec (see `Stock::from_json`), instead of `sheet_svg`
+    pub sheet_json: Option<String>,
     /// SVGs of further exclusion regions (already cut, clamps, defects), in the sheet's frame
     pub exclude: Vec<String>,
     /// at most this many sheets; copies that don't fit are reported as unplaced (None: as many as needed)
@@ -44,6 +46,7 @@ impl Default for Settings {
         Settings {
             sheet: (600.0, 400.0),
             sheet_svg: None,
+            sheet_json: None,
             exclude: vec![],
             max_sheets: None,
             margin: 3.0,
@@ -84,9 +87,10 @@ pub fn parse_part(spec: &str) -> Result<(String, usize), String> {
 
 /// The stock from the settings: the sheet SVG or rectangle, plus the exclusion SVGs.
 pub fn stock(s: &Settings) -> Result<Stock, String> {
-    let mut st = match &s.sheet_svg {
-        Some(path) => Stock::from_svg(path, s.user_unit)?,
-        None => Stock::rect(s.sheet.0, s.sheet.1),
+    let mut st = match (&s.sheet_svg, &s.sheet_json) {
+        (Some(path), _) => Stock::from_svg(path, s.user_unit)?,
+        (None, Some(path)) => Stock::from_json(path)?,
+        (None, None) => Stock::rect(s.sheet.0, s.sheet.1),
     };
     for path in &s.exclude {
         st.exclude_svg(path, s.user_unit)?;

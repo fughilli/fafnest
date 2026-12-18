@@ -31,6 +31,8 @@ def main(argv=None):
     sheet.add_argument("--sheet", help="sheet size WxH, e.g. 600x400")
     sheet.add_argument("--sheet-svg", metavar="FILE",
                        help="sheet of any shape: the outermost closed path of this SVG is the outline, inner paths are holes")
+    sheet.add_argument("--sheet-json", metavar="FILE",
+                       help='sheet of any shape from JSON: {"outline_mm": [[x, y], ...], "exclude_mm": [[[x, y], ...], ...]}')
     ap.add_argument("--exclude", metavar="FILE", action="append", default=[],
                     help="SVG of regions to keep clear (already cut, clamps, defects), in the sheet's frame; repeatable")
     ap.add_argument("--sheets", type=int, metavar="N", help="use at most N sheets; copies that don't fit are reported as unplaced")
@@ -49,11 +51,15 @@ def main(argv=None):
     ap.add_argument("--user-unit", type=float, help="override: millimetres per SVG user unit in the inputs")
     ap.add_argument("--outline", action="store_true", help="draw the sheet outline and exclusions in the output (do not cut them!)")
     ap.add_argument("--no-check", action="store_true", help="skip the full-resolution overlap check")
+    ap.add_argument("--json", action="store_true", help="print placements.json on stdout (the progress report goes to stderr)")
     a = ap.parse_args(argv)
 
     u = UNIT[a.units]
+    say = (lambda *m: print(*m, file=sys.stderr)) if a.json else print   # with --json, stdout carries only the JSON
     if a.sheet_svg:
         stock = Stock.from_svg(a.sheet_svg, a.user_unit)
+    elif a.sheet_json:
+        stock = Stock.from_json(a.sheet_json)
     else:
         try:
             stock = Stock.rectangle(*(float(v) * u for v in a.sheet.lower().split("x")))
@@ -76,14 +82,14 @@ def main(argv=None):
             print("warning: %s: ignoring <%s> for nesting (still exported)" % (path, ">, <".join(sorted(part.skipped))), file=sys.stderr)
         shapes.append(nest.build_shape(part, angles, res, tol, spacing, a.holes, os.path.basename(path)))
         items += [len(shapes) - 1] * n
-    print("prepared %d part(s), %d to place, in %.1fs" % (len(shapes), len(items), time.time() - t0))
+    say("prepared %d part(s), %d to place, in %.1fs" % (len(shapes), len(items), time.time() - t0))
 
     nester = nest.Nester(shapes, items, margin=margin, res=res, stock=stock, max_sheets=a.sheets)
     for si, ok in enumerate(nester.fits):
         if not ok:
             print("warning: %s does not fit on the sheet at any allowed rotation; leaving its %d copies unplaced"
                   % (shapes[si].label, items.count(si)), file=sys.stderr)
-    best = nester.search(a.time, a.seed)
+    best = nester.search(a.time, a.seed, log=say)
 
     os.makedirs(a.out, exist_ok=True)
     nsheets = best.score[1]
@@ -107,16 +113,19 @@ def main(argv=None):
         used = sum(shapes[items[p.item]].area for p in best.placements if p.sheet == k)
         reach = best.extents[k] * res + nester.origin[1]
         out["sheets"].append({"file": path, "used_height_mm": reach, "parts": len(its), "utilisation": used / nester.area})
-        print("%s: %d part(s), used to %.1f of %.1f mm, %.0f%% of the sheet area" % (
+        say("%s: %d part(s), used to %.1f of %.1f mm, %.0f%% of the sheet area" % (
             path, len(its), reach, sh, 100 * used / nester.area))
     json.dump(out, open(os.path.join(a.out, "placements.json"), "w"), indent=1)
+    if a.json:
+        json.dump(out, sys.stdout, indent=1)
+        print()
 
     if not a.no_check:
         oob, bad = nest.check(nester, best)
         if oob > 0.01 or any(ov > 0.01 for *_, ov in bad):
             print("CHECK FAILED: out of bounds by %.3f mm, overlaps %s" % (oob, bad), file=sys.stderr)
             return 2
-        print("check: full-resolution geometry inside the sheet margins and clear of exclusions, no overlaps")
+        say("check: full-resolution geometry inside the sheet margins and clear of exclusions, no overlaps")
     if unplaced and len(unplaced) == len(items):
         print("error: none of the %d copies fit on the sheet (listed as unplaced in placements.json)" % len(items), file=sys.stderr)
         return 1

@@ -53,6 +53,8 @@ fafnest examples/parts/tab.svg:12 examples/parts/star.svg:4 --sheet-svg examples
 fafnest examples/parts/tab.svg:40 --sheet-svg examples/stock/disc.svg --sheets 1 --outline -o out
 # a rectangle that an earlier job already cut into
 fafnest examples/parts/gear.svg:2 examples/parts/tab.svg:8 --sheet 300x200 --exclude examples/stock/cut.svg -o out
+# for programs: the stock as JSON in, placements.json on stdout
+fafnest examples/parts/tab.svg:12 --sheet-json examples/stock/offcut.json --json -o out > result.json
 ```
 
 The sheet SVG is read like a part SVG (same units handling) and defines the frame: placements and output sheets
@@ -63,6 +65,10 @@ as many as needed), and copies that don't fit go into the `unplaced` list of `pl
 when none fit at all, the run exits non-zero. For an irregular stock, `placements.json` also carries the outline
 and exclusions (`stock.outline_mm`, `stock.exclude_mm`), and `--outline` draws them into the sheet SVGs.
 
+`--sheet-json` reads the stock as `{"outline_mm": [[x, y], ...], "exclude_mm": [[[x, y], ...], ...]}` (mm,
+y down; `exclude_mm` are polygons, optional `lines_mm` open polylines, optional `size_mm` the sheet extent). A
+`placements.json` from an earlier run is accepted as well, so a stock can be reused as written.
+
 Each input SVG is one rigid part; `part.svg:N` places N copies. Output: `sheet-1.svg`, `sheet-2.svg`, ... plus
 `placements.json` (part, copy, sheet, rotation, and the 2×3 matrix applied to it, in mm). Units come from the
 SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--user-unit`).
@@ -72,6 +78,7 @@ SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--use
 | `--sheet WxH`, `--units mm\|cm\|in` | mm | sheet size |
 | `--sheet-svg FILE` | | sheet of any shape (instead of `--sheet`): outermost closed path = outline, inner paths = holes |
 | `--exclude FILE` | | SVG of regions to keep clear (already cut, clamps, defects); repeatable |
+| `--sheet-json FILE` | | sheet of any shape as JSON (`outline_mm`, `exclude_mm`) |
 | `--sheets N` | any | use at most N sheets; copies that don't fit are reported as unplaced |
 | `--margin` | 3 mm | keep-out band along the sheet edges, holes and exclusions |
 | `--spacing` | 1 mm | minimum gap between parts (0 = parts may touch and share a kerf) |
@@ -81,6 +88,7 @@ SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--use
 | `--holes` | off | let small parts nest inside other parts' holes |
 | `--time` | 10 s | search budget |
 | `--cpu` / `--gpu-only` | hybrid | pick the engine |
+| `--json` | | print `placements.json` on stdout, progress on stderr |
 | `--trace trace.json` | | record every improvement (for animations) |
 
 After nesting, the result is **checked on the full-resolution geometry** (curves flattened to 0.01 mm): every

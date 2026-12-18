@@ -17,11 +17,14 @@ struct Args {
     #[arg(short, long, default_value = "nested")]
     out: String,
     /// Sheet size WxH, e.g. 600x400
-    #[arg(long, required_unless_present = "sheet_svg", conflicts_with = "sheet_svg")]
+    #[arg(long, required_unless_present_any = ["sheet_svg", "sheet_json"], conflicts_with_all = ["sheet_svg", "sheet_json"])]
     sheet: Option<String>,
     /// Sheet of any shape: the outermost closed path of this SVG is the outline, inner paths are holes
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "sheet_json")]
     sheet_svg: Option<String>,
+    /// Sheet of any shape from JSON: {"outline_mm": [[x, y], ...], "exclude_mm": [[[x, y], ...], ...]}
+    #[arg(long, value_name = "FILE")]
+    sheet_json: Option<String>,
     /// SVG of regions to keep clear (already cut, clamps, defects), in the sheet's frame; repeatable
     #[arg(long, value_name = "FILE")]
     exclude: Vec<String>,
@@ -75,6 +78,9 @@ struct Args {
     /// Skip the full-resolution overlap check
     #[arg(long)]
     no_check: bool,
+    /// Print placements.json on stdout (the progress report goes to stderr)
+    #[arg(long)]
+    json: bool,
     /// Record every improvement to a JSON trace (input for tools/animate.py)
     #[arg(long)]
     trace: Option<String>,
@@ -114,6 +120,7 @@ fn run(a: Args) -> Result<(), String> {
     let s = Settings {
         sheet,
         sheet_svg: a.sheet_svg.clone(),
+        sheet_json: a.sheet_json.clone(),
         exclude: a.exclude.clone(),
         max_sheets: a.sheets,
         margin: a.margin * u,
@@ -133,11 +140,18 @@ fn run(a: Args) -> Result<(), String> {
         time: a.time,
     };
     let warn = |m: String| eprintln!("warning: {m}");
+    // with --json, stdout carries only placements.json
+    let json = a.json;
+    macro_rules! say {
+        ($($t:tt)*) => {
+            if json { eprintln!($($t)*) } else { println!($($t)*) }
+        };
+    }
 
     let t0 = Instant::now();
     let specs: Vec<(String, usize)> = a.parts.iter().map(|p| job::parse_part(p)).collect::<Result<_, _>>()?;
     let (pr, smax) = job::prepare(&specs, &s, &warn)?;
-    println!("prepared {} part(s), {} to place, grid {}x{} cells, in {:.2}s", pr.shapes.len(), pr.items.len(), pr.w, pr.h, t0.elapsed().as_secs_f64());
+    say!("prepared {} part(s), {} to place, grid {}x{} cells, in {:.2}s", pr.shapes.len(), pr.items.len(), pr.w, pr.h, t0.elapsed().as_secs_f64());
 
     let mut ev = job::evaluator(&pr, smax, &s, &warn);
     if a.verify_gpu {
@@ -154,7 +168,7 @@ fn run(a: Args) -> Result<(), String> {
         let g = ev.eval(&orders);
         let c: Vec<Vec<u32>> = orders.par_iter().map(|o| nest::eval_one(&pr, o, smax)).collect();
         let same = g.iter().zip(&c).filter(|(x, y)| x == y).count();
-        println!("verify: {same} of {} orders identical between {} and CPU", orders.len(), ev.name());
+        say!("verify: {same} of {} orders identical between {} and CPU", orders.len(), ev.name());
         if same != orders.len() {
             return Err("GPU and CPU evaluators disagree".into());
         }
@@ -166,7 +180,7 @@ fn run(a: Args) -> Result<(), String> {
         if p.improved {
             let sc = p.best.score;
             let left = p.best.keys.iter().filter(|&&k| k == nest::NONE).count();
-            println!(
+            say!(
                 "gen {} ({:.2}s, {} nests): {} sheet(s), last sheet used to {:.1} mm{}",
                 p.generation,
                 p.elapsed,
@@ -181,14 +195,18 @@ fn run(a: Args) -> Result<(), String> {
         }
     });
     let secs = t0.elapsed().as_secs_f64();
-    println!("{} nests ({:.0} nests/s) on {}", best.evaluated, best.evaluated as f64 / secs.max(1e-9), ev.name());
+    say!("{} nests ({:.0} nests/s) on {}", best.evaluated, best.evaluated as f64 / secs.max(1e-9), ev.name());
     drop(ev);
     if let (Some(t), Some(path)) = (trace, &a.trace) {
         t.finish(path)?;
-        println!("trace: {path}");
+        say!("trace: {path}");
     }
     for line in job::export(&pr, &best, &a.out, a.outline)? {
-        println!("{line}");
+        say!("{line}");
+    }
+    if json {
+        let path = format!("{}/placements.json", a.out);
+        print!("{}", std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?);
     }
     let missing = job::unplaced(&pr, &best);
     if missing.len() == pr.items.len() {
@@ -199,7 +217,7 @@ fn run(a: Args) -> Result<(), String> {
     }
     if !a.no_check {
         job::check(&pr, &best)?;
-        println!("check: full-resolution geometry inside the sheet margins and clear of exclusions, no overlaps");
+        say!("check: full-resolution geometry inside the sheet margins and clear of exclusions, no overlaps");
     }
     Ok(())
 }

@@ -224,3 +224,15 @@ def test_cli_sheet_svg(tmp_path):
     out = json.load(open(tmp_path / "placements.json"))
     assert len(out["stock"]["exclude_mm"]) == 1 and out["unplaced"] and len(out["placements"]) + len(out["unplaced"]) == 30
     assert "sheet-exclusion1" in (tmp_path / "sheet-1.svg").read_text()
+
+
+def test_json_sheet_spec_round_trip(tmp_path):
+    st = Stock.from_json(os.path.join(STOCK, "offcut.json"))
+    assert len(st.outline) == 5 and [c for _, c in st.exclusions] == [True, False] and st.size == (420, 300)
+    out = subprocess.run([sys.executable, "-m", "fafnest", os.path.join(PARTS, "tab.svg:12"), "--sheet-json",
+                          os.path.join(STOCK, "offcut.json"), "--time", "1", "--json", "-o", str(tmp_path)],
+                         env=dict(os.environ, PYTHONPATH=ROOT), capture_output=True, text=True, check=True).stdout
+    d = json.loads(out)
+    assert len(d["placements"]) == 12 and not d["unplaced"]
+    again = Stock.from_json(str(tmp_path / "placements.json"))
+    assert again.size == st.size and len(again.outline) == 5 and [c for _, c in again.exclusions] == [True, False]

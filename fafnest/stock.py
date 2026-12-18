@@ -4,6 +4,7 @@
 Every sheet's occupancy grid starts from `blocked`: a cell is free only if it lies wholly inside the outline,
 outside every exclusion and at least `margin` from both. Cells only partly inside count as occupied, and the margin
 is applied by growing the outside (and the exclusions) with the same exact dilation the part masks use."""
+import json
 import math
 
 import numpy as np
@@ -85,6 +86,21 @@ class Stock:
         hi = outline.max(0)
         size = part.size or tuple(hi)
         return cls((max(size[0], hi[0]), max(size[1], hi[1])), outline, False, polys)
+
+    @classmethod
+    def from_json(cls, path):
+        """{"outline_mm": [[x, y], ...], "exclude_mm": [polygon, ...], "lines_mm": [open polyline, ...],
+        "size_mm": [w, h]}; all but outline_mm optional. A placements.json of an earlier run works too."""
+        top = json.load(open(path))
+        v = top.get("stock", top)
+        outline = _ring(np.asarray(v["outline_mm"], float).reshape(-1, 2))
+        if len(outline) < 3:
+            raise ValueError("%s: outline_mm needs at least 3 points" % path)
+        ex = [(np.asarray(P, float).reshape(-1, 2), closed) for key, closed in (("exclude_mm", True), ("lines_mm", False))
+              for P in v.get(key, [])]
+        hi = outline.max(0)
+        size = v.get("size_mm") or top.get("sheet_mm") or hi
+        return cls((max(size[0], hi[0]), max(size[1], hi[1])), outline, False, ex)
 
     def exclude_svg(self, path, user_unit_mm=None):
         self.exclusions += svg.Part(path, user_unit_mm).polylines(TOL)
@@ -176,7 +192,8 @@ class Stock:
 
     def to_json(self):
         r = lambda P: [[round(float(x), 4), round(float(y), 4)] for x, y in P]
-        return {"outline_mm": r(self.outline), "exclude_mm": [r(P) for P, _ in self.exclusions]}
+        return {"outline_mm": r(self.outline), "exclude_mm": [r(P) for P, c in self.exclusions if c],
+                "lines_mm": [r(P) for P, c in self.exclusions if not c]}
 
     def svg_paths(self):
         """[(id, d, closed)] drawing the outline and the exclusions (for the output sheets; not to be cut)."""
