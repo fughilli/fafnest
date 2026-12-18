@@ -53,6 +53,9 @@ pub struct Variant {
     pub stamp: Grid,
     pub spad: usize,
     pub origin: P,
+    /// the part's bounding-box centre after this rotation, in the same frame as `origin` (mm); the angle tree
+    /// lines rotations up on it
+    pub pivot: P,
 }
 
 pub struct Shape {
@@ -66,6 +69,14 @@ pub struct Shape {
 /// and by tol + spacing (stamp mask). Rotations producing identical masks are dropped.
 pub fn build_shape(part: Part, angles: &[f64], res: f64, tol: f64, spacing: f64, holes: bool, label: String) -> Shape {
     let polys: Vec<(Vec<P>, bool)> = part.polylines(tol / 2.0).into_iter().map(|(p, c)| (geom::rdp(&p, tol / 2.0), c)).collect();
+    let centre = {
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for q in polys.iter().flat_map(|(p, _)| p) {
+            lo = [lo[0].min(q[0]), lo[1].min(q[1])];
+            hi = [hi[0].max(q[0]), hi[1].max(q[1])];
+        }
+        [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0]
+    };
     let made: Vec<Variant> = angles
         .par_iter()
         .map(|&a| {
@@ -80,7 +91,7 @@ pub fn build_shape(part: Part, angles: &[f64], res: f64, tol: f64, spacing: f64,
             let base = geom::rasterize(&rp, lo, res, holes);
             let (test, p1) = geom::dilate(&base, tol / res);
             let (stamp, p2) = geom::dilate(&test, spacing / res);
-            Variant { angle: a, test, stamp, spad: p2, origin: [lo[0] - p1 as f64 * res, lo[1] - p1 as f64 * res] }
+            Variant { angle: a, test, stamp, spad: p2, origin: [lo[0] - p1 as f64 * res, lo[1] - p1 as f64 * res], pivot: svg::apply(&r, centre) }
         })
         .collect();
     let area = {
@@ -339,12 +350,44 @@ fn row_check(pr: &Problem, occ: &[u32], row: usize, t: &[u32], j: usize, x: usiz
     Some(nx)
 }
 
-pub fn eval_one(pr: &Problem, order: &[u32], smax: u32) -> Vec<u32> {
-    let (w, h, ww, vmax) = (pr.w as usize, pr.h as usize, pr.ww as usize, pr.vmax);
-    let (mut occ, mut loss) = match pr.base() {
+/// Empty sheets for one evaluation: occupancy (smax * h rows of ww words) and per-row loss.
+pub fn fresh(pr: &Problem, smax: u32) -> (Vec<u32>, Vec<u32>) {
+    let (h, ww) = (pr.h as usize, pr.ww as usize);
+    match pr.base() {
         Some((bo, bl)) => (bo.repeat(smax as usize), bl.repeat(smax as usize)),
         None => (vec![0u32; smax as usize * h * ww], vec![0u32; smax as usize * h]), // loss: w - longest free run, per sheet row
-    };
+    }
+}
+
+/// Mark a placed part's stamp mask as occupied and refresh the loss of the rows it touched; returns its sheet.
+pub fn stamp(pr: &Problem, occ: &mut [u32], loss: &mut [u32], shape: u32, key: u32) -> u32 {
+    let (w, h, ww) = (pr.w as usize, pr.h as usize, pr.ww as usize);
+    let (sheet, ry, x, vs) = pr.decode(shape, key);
+    let t = pr.vt(shape, vs);
+    let (soff, sh, sw, smw, spad) = (t[4] as usize, t[5] as i64, t[6] as i64, t[7] as usize, t[8] as i64);
+    for r in 0..sh {
+        let ty = ry as i64 - spad + r;
+        if ty < 0 || ty >= h as i64 {
+            continue;
+        }
+        for c in 0..sw {
+            let tx = x as i64 - spad + c;
+            if tx < 0 || tx >= w as i64 {
+                continue;
+            }
+            if pr.masks[soff + r as usize * smw + c as usize / 32] >> (c % 32) & 1 != 0 {
+                occ[((sheet as usize * h) + ty as usize) * ww + tx as usize / 32] |= 1 << (tx % 32);
+            }
+        }
+        let lrow = sheet as usize * h + ty as usize;
+        loss[lrow] = w as u32 - row_maxrun(occ, lrow * ww, w);
+    }
+    sheet
+}
+
+pub fn eval_one(pr: &Problem, order: &[u32], smax: u32) -> Vec<u32> {
+    let (w, h, ww, vmax) = (pr.w as usize, pr.h as usize, pr.ww as usize, pr.vmax);
+    let (mut occ, mut loss) = fresh(pr, smax);
     let mut nsheets = 0u32;
     let mut keys = Vec::with_capacity(order.len());
     for &shape in order {
@@ -404,28 +447,8 @@ pub fn eval_one(pr: &Problem, order: &[u32], smax: u32) -> Vec<u32> {
         if best == NONE {
             continue;
         }
-        // stamp
-        let (sheet, ry, x, vs) = pr.decode(shape, best);
+        let sheet = stamp(pr, &mut occ, &mut loss, shape, best);
         nsheets = nsheets.max(sheet + 1);
-        let t = pr.vt(shape, vs);
-        let (soff, sh, sw, smw, spad) = (t[4] as usize, t[5] as i64, t[6] as i64, t[7] as usize, t[8] as i64);
-        for r in 0..sh {
-            let ty = ry as i64 - spad + r;
-            if ty < 0 || ty >= h as i64 {
-                continue;
-            }
-            for c in 0..sw {
-                let tx = x as i64 - spad + c;
-                if tx < 0 || tx >= w as i64 {
-                    continue;
-                }
-                if pr.masks[soff + r as usize * smw + c as usize / 32] >> (c % 32) & 1 != 0 {
-                    occ[((sheet as usize * h) + ty as usize) * ww + tx as usize / 32] |= 1 << (tx % 32);
-                }
-            }
-            let lrow = sheet as usize * h + ty as usize;
-            loss[lrow] = w as u32 - row_maxrun(&occ, lrow * ww, w);
-        }
     }
     keys
 }
