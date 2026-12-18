@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fafnest"
+version = "0.1.0"
+description = "Nest SVG parts onto sheets with FFT raster packing; exports the original full-resolution curves"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.21"]
+keywords = ["nesting", "laser cutting", "cnc", "svg", "packing", "fft"]
+
+[project.optional-dependencies]
+fast = ["scipy>=1.6"]
+test = ["pytest"]
+
+[project.scripts]
+fafnest-py = "fafnest.cli:main"
+
+[tool.setuptools]
+packages = ["fafnest"]

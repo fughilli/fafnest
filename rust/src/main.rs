@@ -1,0 +1,178 @@
+//! fafnest CLI.
+
+use clap::Parser;
+use fafnest::job::{self, Mode, Settings};
+use fafnest::nest;
+use rayon::prelude::*;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(name = "fafnest", version, about = "Fast As F#$& Nester: GPU + CPU raster nesting of SVG parts")]
+struct Args {
+    /// SVG files, one part each; `part.svg:N` places N copies
+    #[arg(required = true)]
+    parts: Vec<String>,
+    /// Output directory
+    #[arg(short, long, default_value = "nested")]
+    out: String,
+    /// Sheet size WxH, e.g. 600x400
+    #[arg(long)]
+    sheet: String,
+    /// Units of --sheet/--margin/--spacing/--res/--tolerance: mm, cm or in
+    #[arg(long, default_value = "mm")]
+    units: String,
+    /// Keep-out band along the sheet edges
+    #[arg(long, default_value_t = 3.0)]
+    margin: f64,
+    /// Minimum gap between parts
+    #[arg(long, default_value_t = 1.0)]
+    spacing: f64,
+    /// Raster cell size; smaller = tighter packing, slower
+    #[arg(long, default_value_t = 0.5)]
+    res: f64,
+    /// Decimation tolerance of the nesting proxy; masks are grown by it, so the result stays collision-free
+    #[arg(long, default_value_t = 0.25)]
+    tolerance: f64,
+    /// Number of evenly spaced rotations to try
+    #[arg(long, default_value_t = 4)]
+    rotations: u32,
+    /// Explicit comma-separated rotation angles in degrees (overrides --rotations)
+    #[arg(long)]
+    angles: Option<String>,
+    /// Search time budget in seconds
+    #[arg(long, default_value_t = 10.0)]
+    time: f64,
+    /// Part orders evaluated per GPU batch (GPU memory permitting)
+    #[arg(long, default_value_t = 512)]
+    population: usize,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Let parts nest inside other parts' holes (only if every closed contour inside a part is a cut)
+    #[arg(long)]
+    holes: bool,
+    /// Override: millimetres per SVG user unit in the inputs
+    #[arg(long)]
+    user_unit: Option<f64>,
+    /// Draw the sheet outline in the output (do not cut it!)
+    #[arg(long)]
+    outline: bool,
+    /// Use only the CPU (all cores)
+    #[arg(long, conflicts_with = "gpu_only")]
+    cpu: bool,
+    /// Use only the GPU (default: GPU and CPU together)
+    #[arg(long)]
+    gpu_only: bool,
+    /// Skip the full-resolution overlap check
+    #[arg(long)]
+    no_check: bool,
+    /// Record every improvement to a JSON trace (input for tools/animate.py)
+    #[arg(long)]
+    trace: Option<String>,
+    /// GPU threads per (order, rotation) row sweep
+    #[arg(long, default_value_t = 32, hide = true)]
+    lanes: u32,
+    /// Evaluate random orders on both GPU and CPU and compare (debugging)
+    #[arg(long, hide = true)]
+    verify_gpu: bool,
+}
+
+fn main() {
+    if let Err(e) = run(Args::parse()) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run(a: Args) -> Result<(), String> {
+    let u = match a.units.as_str() {
+        "mm" => 1.0,
+        "cm" => 10.0,
+        "in" => 25.4,
+        x => return Err(format!("unknown units {x}")),
+    };
+    let dims: Vec<f64> =
+        a.sheet.to_lowercase().split('x').map(|v| v.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| "--sheet must look like 600x400")?;
+    if dims.len() != 2 {
+        return Err("--sheet must look like 600x400".into());
+    }
+    let s = Settings {
+        sheet: (dims[0] * u, dims[1] * u),
+        margin: a.margin * u,
+        spacing: a.spacing * u,
+        res: a.res * u,
+        tolerance: a.tolerance * u,
+        angles: match &a.angles {
+            Some(s) => s.split(',').map(|v| v.trim().parse::<f64>().map_err(|_| format!("bad angle {v}"))).collect::<Result<_, _>>()?,
+            None => job::evenly_spaced(a.rotations),
+        },
+        holes: a.holes,
+        user_unit: a.user_unit,
+        population: a.population,
+        lanes: a.lanes,
+        mode: if a.cpu { Mode::Cpu } else if a.gpu_only || a.verify_gpu { Mode::Gpu } else { Mode::Hybrid },
+        seed: a.seed,
+        time: a.time,
+    };
+    let warn = |m: String| eprintln!("warning: {m}");
+
+    let t0 = Instant::now();
+    let specs: Vec<(String, usize)> = a.parts.iter().map(|p| job::parse_part(p)).collect::<Result<_, _>>()?;
+    let (pr, smax) = job::prepare(&specs, &s, &warn)?;
+    println!("prepared {} part(s), {} to place, grid {}x{} cells, in {:.2}s", pr.shapes.len(), pr.items.len(), pr.w, pr.h, t0.elapsed().as_secs_f64());
+
+    let mut ev = job::evaluator(&pr, smax, &s, &warn);
+    if a.verify_gpu {
+        let mut rng = nest::Rng::new(a.seed + 7);
+        let orders: Vec<Vec<u32>> = (0..ev.capacity().min(64))
+            .map(|_| {
+                let mut o: Vec<u32> = pr.items.clone();
+                for i in (1..o.len()).rev() {
+                    o.swap(i, rng.below(i + 1));
+                }
+                o
+            })
+            .collect();
+        let g = ev.eval(&orders);
+        let c: Vec<Vec<u32>> = orders.par_iter().map(|o| nest::eval_one(&pr, o, smax)).collect();
+        let same = g.iter().zip(&c).filter(|(x, y)| x == y).count();
+        println!("verify: {same} of {} orders identical between {} and CPU", orders.len(), ev.name());
+        if same != orders.len() {
+            return Err("GPU and CPU evaluators disagree".into());
+        }
+    }
+
+    let mut trace = a.trace.as_ref().map(|_| job::Trace::new(&pr));
+    let stop = AtomicBool::new(false);
+    let best = nest::search(&pr, ev.as_mut(), s.time, s.seed, &stop, &mut |p| {
+        if p.improved {
+            if p.best.score.0 != u64::MAX {
+                println!(
+                    "gen {} ({:.2}s, {} nests): {} sheet(s), last sheet used to {:.1} mm",
+                    p.generation, p.elapsed, p.evaluated, p.best.score.0, p.best.score.1 as f64 * pr.res + pr.margin
+                );
+            }
+            if let Some(t) = trace.as_mut() {
+                t.record(&pr, p);
+            }
+        }
+    });
+    let secs = t0.elapsed().as_secs_f64();
+    println!("{} nests ({:.0} nests/s) on {}", best.evaluated, best.evaluated as f64 / secs.max(1e-9), ev.name());
+    drop(ev);
+    if best.score.0 == u64::MAX {
+        return Err("no order fit the parts on the sheets available".into());
+    }
+    if let (Some(t), Some(path)) = (trace, &a.trace) {
+        t.finish(path)?;
+        println!("trace: {path}");
+    }
+    for line in job::export(&pr, &best, &a.out, a.outline)? {
+        println!("{line}");
+    }
+    if !a.no_check {
+        job::check(&pr, &best)?;
+        println!("check: full-resolution geometry inside margins, no overlaps");
+    }
+    Ok(())
+}

@@ -1,0 +1,572 @@
+//! Shapes, packed mask tables, the bit-packed placement evaluator (CPU reference for the GPU kernel),
+//! the population search over part orders, and the full-resolution overlap check.
+//!
+//! Placement rule (identical on CPU and GPU, and equivalent to the Python FFT reference): sheets are stacked
+//! into one tall grid; for the next part, every rotation variant and every position is a candidate, and the
+//! candidate with the smallest key wins, where
+//!     key = ((global_row + h) * W + x) * VMAX + variant
+//! i.e. first-fit over sheets, then lowest reach (row + height), then leftmost, then first variant.
+
+use crate::geom::{self, Grid};
+use crate::svg::{self, Part, M3, P};
+use rayon::prelude::*;
+use std::time::Instant;
+
+pub const NONE: u32 = u32::MAX;
+pub const EMPTY_ROW: u32 = u32::MAX;
+
+fn longest_run(it: impl Iterator<Item = bool>) -> u32 {
+    let (mut best, mut cur) = (0u32, 0u32);
+    for b in it {
+        cur = if b { cur + 1 } else { 0 };
+        best = best.max(cur);
+    }
+    best
+}
+
+/// Longest run of free cells in [0, w) of one packed occupancy row.
+pub fn row_maxrun(occ: &[u32], row: usize, w: usize) -> u32 {
+    let (mut best, mut cur) = (0u32, 0u32);
+    let mut c = 0usize;
+    while c < w {
+        let word = occ[row + (c >> 5)];
+        if c & 31 == 0 && c + 32 <= w && (word == 0 || word == u32::MAX) {
+            cur = if word == 0 { cur + 32 } else { 0 };
+            best = best.max(cur);
+            c += 32;
+            continue;
+        }
+        cur = if word >> (c & 31) & 1 == 0 { cur + 1 } else { 0 };
+        best = best.max(cur);
+        c += 1;
+    }
+    best
+}
+
+pub struct Variant {
+    pub angle: f64,
+    pub test: Grid,
+    pub stamp: Grid,
+    pub spad: usize,
+    pub origin: P,
+}
+
+pub struct Shape {
+    pub part: Part,
+    pub variants: Vec<Variant>,
+    pub area: f64,
+    pub label: String,
+}
+
+/// Decimate (flatten at tol/2, RDP at tol/2), rasterise each rotation conservatively, grow by tol (test mask)
+/// and by tol + spacing (stamp mask). Rotations producing identical masks are dropped.
+pub fn build_shape(part: Part, angles: &[f64], res: f64, tol: f64, spacing: f64, holes: bool, label: String) -> Shape {
+    let polys: Vec<(Vec<P>, bool)> = part.polylines(tol / 2.0).into_iter().map(|(p, c)| (geom::rdp(&p, tol / 2.0), c)).collect();
+    let made: Vec<Variant> = angles
+        .par_iter()
+        .map(|&a| {
+            let r = svg::rot3(a);
+            let rp: Vec<(Vec<P>, bool)> = polys.iter().map(|(p, c)| (p.iter().map(|q| svg::apply(&r, *q)).collect(), *c)).collect();
+            let mut lo = [f64::INFINITY; 2];
+            for (p, _) in &rp {
+                for q in p {
+                    lo = [lo[0].min(q[0]), lo[1].min(q[1])];
+                }
+            }
+            let base = geom::rasterize(&rp, lo, res, holes);
+            let (test, p1) = geom::dilate(&base, tol / res);
+            let (stamp, p2) = geom::dilate(&test, spacing / res);
+            Variant { angle: a, test, stamp, spad: p2, origin: [lo[0] - p1 as f64 * res, lo[1] - p1 as f64 * res] }
+        })
+        .collect();
+    let area = {
+        let r = svg::rot3(0.0);
+        let rp: Vec<(Vec<P>, bool)> = polys.iter().map(|(p, c)| (p.iter().map(|q| svg::apply(&r, *q)).collect(), *c)).collect();
+        let mut lo = [f64::INFINITY; 2];
+        for (p, _) in &rp {
+            for q in p {
+                lo = [lo[0].min(q[0]), lo[1].min(q[1])];
+            }
+        }
+        geom::rasterize(&rp, lo, res, holes).count() as f64 * res * res
+    };
+    let mut variants: Vec<Variant> = Vec::new();
+    for v in made {
+        if !variants.iter().any(|u| u.test == v.test && u.stamp == v.stamp) {
+            variants.push(v);
+        }
+    }
+    Shape { part, variants, area, label }
+}
+
+pub struct Problem {
+    pub shapes: Vec<Shape>,
+    pub items: Vec<u32>,
+    pub sheet: (f64, f64),
+    pub margin: f64,
+    pub res: f64,
+    pub w: u32,
+    pub h: u32,
+    pub ww: u32,
+    pub vmax: u32,
+    pub masks: Vec<u32>,
+    /// per variant: [test_off, h, w, mw, stamp_off, sh, sw, smw, spad, lr_off, 0, 0]; at lr_off, for each test
+    /// row: leftmost set pixel (EMPTY_ROW if none), then rightmost, then the longest run of set pixels
+    /// ("need": a sheet row whose longest free run is shorter cannot host that mask row anywhere)
+    pub vtab: Vec<u32>,
+    /// per shape: [first variant, variant count]
+    pub stab: Vec<u32>,
+    pub max_stamp_words: u32,
+    pub max_stamp_rows: u32,
+}
+
+impl Problem {
+    pub fn new(mut shapes: Vec<Shape>, items: Vec<u32>, sw: f64, sh: f64, margin: f64, res: f64) -> Result<Problem, String> {
+        let w = ((sw - 2.0 * margin) / res).floor();
+        let h = ((sh - 2.0 * margin) / res).floor();
+        if w < 1.0 || h < 1.0 {
+            return Err("sheet is smaller than its margins".into());
+        }
+        let (w, h) = (w as u32, h as u32);
+        for s in shapes.iter_mut() {
+            s.variants.retain(|v| v.test.h as u32 <= h && v.test.w as u32 <= w);
+            if s.variants.is_empty() {
+                return Err(format!("{} does not fit on the sheet at any allowed rotation", s.label));
+            }
+        }
+        let (mut masks, mut vtab, mut stab, mut msw, mut msr) = (vec![], vec![], vec![], 0u32, 0u32);
+        for s in &shapes {
+            stab.extend([(vtab.len() / 12) as u32, s.variants.len() as u32]);
+            for v in &s.variants {
+                let (mw, t) = v.test.packed();
+                let (smw, st) = v.stamp.packed();
+                let toff = masks.len() as u32;
+                masks.extend(t);
+                let soff = masks.len() as u32;
+                masks.extend(st);
+                let lroff = masks.len() as u32;
+                let (tw, th) = (v.test.w, v.test.h);
+                let row = |r: usize| (0..tw).filter(move |&c| v.test.d[r * tw + c]);
+                masks.extend((0..th).map(|r| row(r).next().map_or(EMPTY_ROW, |c| c as u32)));
+                masks.extend((0..th).map(|r| row(r).last().map_or(EMPTY_ROW, |c| c as u32)));
+                masks.extend((0..th).map(|r| longest_run((0..tw).map(|c| v.test.d[r * tw + c]))));
+                vtab.extend([toff, v.test.h as u32, v.test.w as u32, mw as u32, soff, v.stamp.h as u32, v.stamp.w as u32, smw as u32, v.spad as u32, lroff, 0, 0]);
+                msw = msw.max((v.stamp.h * (smw + 1)) as u32);
+                msr = msr.max(v.stamp.h as u32);
+            }
+        }
+        if masks.is_empty() {
+            masks.push(0);
+        }
+        let vmax = shapes.iter().map(|s| s.variants.len() as u32).max().unwrap();
+        Ok(Problem { shapes, items, sheet: (sw, sh), margin, res, w, h, ww: w.div_ceil(32) + 1, vmax, masks, vtab, stab, max_stamp_words: msw, max_stamp_rows: msr })
+    }
+
+    /// Largest sheet count whose keys fit in u32.
+    pub fn max_sheets_for_keys(&self) -> u32 {
+        let hmax = (0..self.vtab.len() / 12).map(|v| self.vtab[v * 12 + 1]).max().unwrap() as u64;
+        let lim = (u32::MAX as u64 - 1) / self.vmax as u64 / (self.w as u64 + 1);
+        (lim.saturating_sub(hmax) / self.h as u64) as u32
+    }
+
+    pub fn vt(&self, shape: u32, vs: u32) -> &[u32] {
+        let v = (self.stab[shape as usize * 2] + vs) as usize;
+        &self.vtab[v * 12..v * 12 + 12]
+    }
+
+    /// key -> (sheet, row, x, variant slot)
+    pub fn decode(&self, shape: u32, key: u32) -> (u32, u32, u32, u32) {
+        let vs = key % self.vmax;
+        let rest = key / self.vmax;
+        let x = rest % self.w;
+        let yg = rest / self.w - self.vt(shape, vs)[1];
+        (yg / self.h, yg % self.h, x, vs)
+    }
+
+    /// (sheets used, reach on the last sheet, total reach) from one member's keys; MAX if it failed.
+    pub fn score(&self, shapes: &[u32], keys: &[u32]) -> (u64, u64, u64) {
+        if keys.contains(&NONE) {
+            return (u64::MAX, u64::MAX, u64::MAX);
+        }
+        let mut ext: Vec<u64> = vec![];
+        for (&s, &k) in shapes.iter().zip(keys) {
+            let (sheet, ry, _, vs) = self.decode(s, k);
+            if ext.len() <= sheet as usize {
+                ext.resize(sheet as usize + 1, 0);
+            }
+            let reach = (ry + self.vt(s, vs)[1]) as u64;
+            ext[sheet as usize] = ext[sheet as usize].max(reach);
+        }
+        (ext.len() as u64, *ext.last().unwrap(), ext.iter().sum())
+    }
+
+    pub fn matrix(&self, shape: u32, key: u32) -> (u32, M3, f64) {
+        let (sheet, ry, x, vs) = self.decode(shape, key);
+        let v = &self.shapes[shape as usize].variants[vs as usize];
+        let t = [self.margin + x as f64 * self.res - v.origin[0], self.margin + ry as f64 * self.res - v.origin[1]];
+        (sheet, svg::mul(&svg::translate3(t[0], t[1]), &svg::rot3(v.angle)), v.angle)
+    }
+}
+
+// ------------------------------------------------------------------ CPU evaluator (reference + fallback)
+
+#[inline]
+fn row_hits(occ: &[u32], orow: usize, masks: &[u32], mrow: usize, mw: usize, s: u32) -> bool {
+    let mut prev = 0u32;
+    for k in 0..=mw {
+        let mk = if k < mw { masks[mrow + k] } else { 0 };
+        let sh = if s != 0 { (mk << s) | (prev >> (32 - s)) } else { mk };
+        prev = mk;
+        if sh & occ[orow + k] != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// First free cell at or after p in an occupancy row (row_len words); >= 32*row_len if none.
+#[inline]
+fn next_free(occ: &[u32], row: usize, row_len: usize, p: usize) -> usize {
+    let mut k = p >> 5;
+    if k >= row_len {
+        return p;
+    }
+    let mut bits = !occ[row + k] & (u32::MAX << (p & 31));
+    while bits == 0 {
+        k += 1;
+        if k >= row_len {
+            return k * 32;
+        }
+        bits = !occ[row + k];
+    }
+    k * 32 + bits.trailing_zeros() as usize
+}
+
+#[inline]
+fn occupied(occ: &[u32], row: usize, p: usize) -> bool {
+    occ[row + (p >> 5)] >> (p & 31) & 1 != 0
+}
+
+/// None if mask row j at x is collision-free; otherwise the next x worth testing: if the row's leftmost or
+/// rightmost pixel sits on an occupied run, every x until that run ends collides too.
+#[inline]
+fn row_check(pr: &Problem, occ: &[u32], row: usize, t: &[u32], j: usize, x: usize) -> Option<usize> {
+    let (toff, mw, lroff, vh) = (t[0] as usize, t[3] as usize, t[9] as usize, t[1] as usize);
+    if !row_hits(occ, row + (x >> 5), &pr.masks, toff + j * mw, mw, (x & 31) as u32) {
+        return None;
+    }
+    let ww = pr.ww as usize;
+    let (l, r) = (pr.masks[lroff + j] as usize, pr.masks[lroff + vh + j] as usize);
+    let mut nx = x + 1;
+    if occupied(occ, row, x + l) {
+        nx = nx.max(next_free(occ, row, ww, x + l) - l);
+    }
+    if occupied(occ, row, x + r) {
+        nx = nx.max(next_free(occ, row, ww, x + r) - r);
+    }
+    Some(nx)
+}
+
+pub fn eval_one(pr: &Problem, order: &[u32], smax: u32) -> Vec<u32> {
+    let (w, h, ww, vmax) = (pr.w as usize, pr.h as usize, pr.ww as usize, pr.vmax);
+    let mut occ = vec![0u32; smax as usize * h * ww];
+    let mut loss = vec![0u32; smax as usize * h]; // w - longest free run, per sheet row
+    let mut nsheets = 0u32;
+    let mut keys = Vec::with_capacity(order.len());
+    for &shape in order {
+        let vc = pr.stab[shape as usize * 2 + 1];
+        let mut best = NONE;
+        for vs in 0..vc {
+            let t = pr.vt(shape, vs);
+            let (vh, vw) = (t[1] as usize, t[2] as usize);
+            let need = &pr.masks[t[9] as usize + 2 * vh..t[9] as usize + 3 * vh];
+            let mut rhint = 0usize;
+            let rows = (nsheets + 1).min(smax) as usize * h;
+            let mut hint = 0usize;
+            'rows: for yg in 0..rows {
+                let (sheet, ry) = (yg / h, yg % h);
+                if ry + vh > h {
+                    continue;
+                }
+                let kbase = ((yg + vh) * w) as u64;
+                if kbase * vmax as u64 + vs as u64 >= best as u64 {
+                    break;
+                }
+                let lrow = sheet * h + ry;
+                let short = |j: usize| (w as u32 - loss[lrow + j]) < need[j];
+                if short(rhint) {
+                    continue;
+                }
+                if let Some(j) = (0..vh).find(|&j| short(j)) {
+                    rhint = j;
+                    continue;
+                }
+                let rowbase = (sheet * h + ry) * ww;
+                let mut x = 0usize;
+                while x <= w - vw {
+                    let key = ((kbase + x as u64) * vmax as u64 + vs as u64) as u32;
+                    if key >= best {
+                        break 'rows;
+                    }
+                    if let Some(nx) = row_check(pr, &occ, rowbase + hint * ww, t, hint, x) {
+                        x = nx;
+                        continue;
+                    }
+                    let hit = (0..vh).filter(|&j| j != hint).find_map(|j| row_check(pr, &occ, rowbase + j * ww, t, j, x).map(|nx| (j, nx)));
+                    match hit {
+                        Some((j, nx)) => {
+                            hint = j;
+                            x = nx;
+                        }
+                        None => {
+                            best = key;
+                            break 'rows;
+                        }
+                    }
+                }
+            }
+        }
+        keys.push(best);
+        if best == NONE {
+            keys.resize(order.len(), NONE);
+            break;
+        }
+        // stamp
+        let (sheet, ry, x, vs) = pr.decode(shape, best);
+        nsheets = nsheets.max(sheet + 1);
+        let t = pr.vt(shape, vs);
+        let (soff, sh, sw, smw, spad) = (t[4] as usize, t[5] as i64, t[6] as i64, t[7] as usize, t[8] as i64);
+        for r in 0..sh {
+            let ty = ry as i64 - spad + r;
+            if ty < 0 || ty >= h as i64 {
+                continue;
+            }
+            for c in 0..sw {
+                let tx = x as i64 - spad + c;
+                if tx < 0 || tx >= w as i64 {
+                    continue;
+                }
+                if pr.masks[soff + r as usize * smw + c as usize / 32] >> (c % 32) & 1 != 0 {
+                    occ[((sheet as usize * h) + ty as usize) * ww + tx as usize / 32] |= 1 << (tx % 32);
+                }
+            }
+            let lrow = sheet as usize * h + ty as usize;
+            loss[lrow] = w as u32 - row_maxrun(&occ, lrow * ww, w);
+        }
+    }
+    keys
+}
+
+pub trait Evaluator {
+    fn capacity(&self) -> usize;
+    fn eval(&mut self, orders: &[Vec<u32>]) -> Vec<Vec<u32>>;
+    fn name(&self) -> String;
+}
+
+pub struct Cpu<'a> {
+    pub pr: &'a Problem,
+    pub smax: u32,
+    pub pop: usize,
+}
+
+impl Evaluator for Cpu<'_> {
+    fn capacity(&self) -> usize {
+        self.pop
+    }
+    fn eval(&mut self, orders: &[Vec<u32>]) -> Vec<Vec<u32>> {
+        orders.par_iter().map(|o| eval_one(self.pr, o, self.smax)).collect()
+    }
+    fn name(&self) -> String {
+        format!("CPU ({} threads)", rayon::current_num_threads())
+    }
+}
+
+// ------------------------------------------------------------------ search
+
+pub struct Rng(u64);
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1)
+    }
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    pub fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+fn mutate(pr: &Problem, parent: &[u32], rng: &mut Rng) -> Vec<u32> {
+    let n = parent.len();
+    let mut o = parent.to_vec();
+    if n < 2 {
+        return o;
+    }
+    let ops = [1, 1, 2, 3][rng.below(4)];
+    for _ in 0..ops {
+        let (i, j) = (rng.below(n), rng.below(n));
+        if i == j || (pr.items[o[i] as usize] == pr.items[o[j] as usize] && rng.unit() < 0.8) {
+            continue;
+        }
+        let u = rng.unit();
+        if u < 0.6 {
+            o.swap(i, j);
+        } else if u < 0.9 {
+            let v = o.remove(i);
+            o.insert(j, v);
+        } else {
+            let (a, b) = (i.min(j), i.max(j));
+            o[a..=b].reverse();
+        }
+    }
+    o
+}
+
+#[derive(Clone)]
+pub struct Best {
+    pub perm: Vec<u32>,
+    pub keys: Vec<u32>,
+    pub score: (u64, u64, u64),
+    pub evaluated: u64,
+}
+
+/// Reported after every generation; `improved` carries the new best when there is one.
+pub struct Progress<'b> {
+    pub generation: u64,
+    pub elapsed: f64,
+    pub evaluated: u64,
+    pub best: &'b Best,
+    pub improved: bool,
+}
+
+/// (mu + lambda) evolution over part orders: each generation the whole population is evaluated in one batch.
+/// Runs until `budget` seconds pass or `stop` is set.
+pub fn search(
+    pr: &Problem,
+    ev: &mut dyn Evaluator,
+    budget: f64,
+    seed: u64,
+    stop: &std::sync::atomic::AtomicBool,
+    on: &mut dyn FnMut(&Progress),
+) -> Best {
+    let n = pr.items.len();
+    let mut rng = Rng::new(seed);
+    let area: Vec<f64> = pr.items.iter().map(|&s| pr.shapes[s as usize].area).collect();
+    let dim: Vec<f64> = pr.items.iter().map(|&s| pr.shapes[s as usize].variants.iter().map(|v| v.test.h.max(v.test.w)).max().unwrap() as f64).collect();
+    let by = |f: &dyn Fn(usize) -> f64| {
+        let mut o: Vec<u32> = (0..n as u32).collect();
+        o.sort_by(|&a, &b| f(b as usize).partial_cmp(&f(a as usize)).unwrap());
+        o
+    };
+    let seeds = vec![by(&|i| area[i]), by(&|i| dim[i]), by(&|i| area[i] * dim[i])];
+    let pop = ev.capacity().max(seeds.len());
+    let elite_n = (pop / 8).clamp(1, 32);
+    let mut popn: Vec<Vec<u32>> = seeds.clone();
+    while popn.len() < pop {
+        let p = seeds[popn.len() % seeds.len()].clone();
+        popn.push(mutate(pr, &p, &mut rng));
+    }
+    let t0 = Instant::now();
+    let mut best: Option<Best> = None;
+    let mut elite: Vec<((u64, u64, u64), Vec<u32>)> = vec![];
+    let mut evaluated = 0u64;
+    let mut gen = 0u64;
+    // generation size adapts so a generation takes about `target` seconds: big jobs still iterate often
+    let target = (budget / 20.0).clamp(0.05, 1.0);
+    let floor = rayon::current_num_threads().max(seeds.len());
+    let mut gen_size: usize;
+    loop {
+        let tg = Instant::now();
+        let shapes: Vec<Vec<u32>> = popn.iter().map(|o| o.iter().map(|&i| pr.items[i as usize]).collect()).collect();
+        let keys = ev.eval(&shapes);
+        evaluated += popn.len() as u64;
+        let mut improved = false;
+        for (k, (o, ks)) in popn.iter().zip(&keys).enumerate() {
+            let sc = pr.score(&shapes[k], ks);
+            if best.as_ref().is_none_or(|b| sc < b.score) {
+                improved = true;
+                best = Some(Best { perm: o.clone(), keys: ks.clone(), score: sc, evaluated: 0 });
+            }
+            if !elite.iter().any(|(_, e)| e == o) {
+                elite.push((sc, o.clone()));
+            }
+        }
+        elite.sort_by(|a, b| a.0.cmp(&b.0));
+        elite.truncate(elite_n);
+        let dt = tg.elapsed().as_secs_f64().max(1e-6);
+        gen_size = ((popn.len() as f64 * target / dt).round() as usize).clamp(floor, ev.capacity().max(floor));
+        if let Some(b) = best.as_mut() {
+            b.evaluated = evaluated;
+            on(&Progress { generation: gen, elapsed: t0.elapsed().as_secs_f64(), evaluated, best: b, improved });
+        }
+        gen += 1;
+        if t0.elapsed().as_secs_f64() >= budget || n < 2 || stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        popn = (0..gen_size)
+            .map(|_| {
+                let r = rng.unit();
+                let p = &elite[((r * r) * elite.len() as f64) as usize].1; // rank-biased parent
+                mutate(pr, p, &mut rng)
+            })
+            .collect();
+    }
+    best.unwrap()
+}
+
+// ------------------------------------------------------------------ check
+
+/// Full-resolution check: max out-of-bounds distance (mm) and overlapping pairs (i, j, mm^2).
+pub fn check(pr: &Problem, placed: &[(u32, u32, M3)], tol: f64, res: f64) -> (f64, Vec<(usize, usize, f64)>) {
+    let (sw, sh) = pr.sheet;
+    let m = pr.margin;
+    let geo: Vec<(u32, Vec<(Vec<P>, bool)>, P, P)> = placed
+        .par_iter()
+        .map(|(shape, sheet, mat)| {
+            let polys: Vec<(Vec<P>, bool)> = pr.shapes[*shape as usize]
+                .part
+                .polylines(tol)
+                .into_iter()
+                .map(|(p, c)| (p.into_iter().map(|q| svg::apply(mat, q)).collect(), c))
+                .collect();
+            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for (p, _) in &polys {
+                for q in p {
+                    lo = [lo[0].min(q[0]), lo[1].min(q[1])];
+                    hi = [hi[0].max(q[0]), hi[1].max(q[1])];
+                }
+            }
+            (*sheet, polys, lo, hi)
+        })
+        .collect();
+    let oob = geo.iter().map(|(_, _, lo, hi)| (m - lo[0]).max(m - lo[1]).max(hi[0] - (sw - m)).max(hi[1] - (sh - m))).fold(0.0, f64::max);
+    let pairs: Vec<(usize, usize)> = (0..geo.len()).flat_map(|a| (a + 1..geo.len()).map(move |b| (a, b))).collect();
+    let bad = pairs
+        .par_iter()
+        .filter_map(|&(a, b)| {
+            let (sa, pa, la, ha) = &geo[a];
+            let (sb, pb, lb, hb) = &geo[b];
+            let lo = [la[0].max(lb[0]), la[1].max(lb[1])];
+            let hi = [ha[0].min(hb[0]), ha[1].min(hb[1])];
+            if sa != sb || hi[0] <= lo[0] || hi[1] <= lo[1] {
+                return None;
+            }
+            let (gh, gw) = (((hi[1] - lo[1]) / res).ceil() as usize, ((hi[0] - lo[0]) / res).ceil() as usize);
+            let px = |ps: &Vec<(Vec<P>, bool)>| -> Vec<Vec<P>> {
+                ps.iter().filter(|(_, c)| *c).map(|(p, _)| p.iter().map(|q| [(q[0] - lo[0]) / res, (q[1] - lo[1]) / res]).collect()).collect()
+            };
+            let (qa, qb) = (px(pa), px(pb));
+            let ga = geom::fill(&qa.iter().map(|v| v.as_slice()).collect::<Vec<_>>(), gh, gw, false);
+            let gb = geom::fill(&qb.iter().map(|v| v.as_slice()).collect::<Vec<_>>(), gh, gw, false);
+            let ov = ga.d.iter().zip(&gb.d).filter(|(x, y)| **x && **y).count() as f64 * res * res;
+            (ov > 0.0).then_some((a, b, ov))
+        })
+        .collect();
+    (oob, bad)
+}

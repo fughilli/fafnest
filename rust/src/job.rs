@@ -1,0 +1,258 @@
+//! The pipeline shared by the CLI and the GUI: settings -> shapes -> problem -> evaluator -> search -> export.
+
+use crate::nest::{self, Best, Evaluator, Problem, Shape};
+use crate::{gpu, svg};
+use rayon::prelude::*;
+use std::fmt::Write as _;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// GPU and all CPU cores together
+    Hybrid,
+    Cpu,
+    Gpu,
+}
+
+/// All lengths in millimetres.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub sheet: (f64, f64),
+    pub margin: f64,
+    pub spacing: f64,
+    pub res: f64,
+    pub tolerance: f64,
+    pub angles: Vec<f64>,
+    pub holes: bool,
+    pub user_unit: Option<f64>,
+    pub population: usize,
+    pub lanes: u32,
+    pub mode: Mode,
+    pub seed: u64,
+    pub time: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            sheet: (600.0, 400.0),
+            margin: 3.0,
+            spacing: 1.0,
+            res: 0.5,
+            tolerance: 0.25,
+            angles: vec![0.0, 90.0, 180.0, 270.0],
+            holes: false,
+            user_unit: None,
+            population: 512,
+            lanes: 32,
+            mode: Mode::Hybrid,
+            seed: 0,
+            time: 10.0,
+        }
+    }
+}
+
+pub fn evenly_spaced(n: u32) -> Vec<f64> {
+    let n = n.max(1);
+    (0..n).map(|i| i as f64 * 360.0 / n as f64).collect()
+}
+
+/// `part.svg` or `part.svg:N` (N copies).
+pub fn parse_part(spec: &str) -> Result<(String, usize), String> {
+    if std::path::Path::new(spec).exists() {
+        return Ok((spec.to_string(), 1));
+    }
+    if let Some(i) = spec.rfind([':', '*']) {
+        if let Ok(n) = spec[i + 1..].parse::<usize>() {
+            if std::path::Path::new(&spec[..i]).exists() {
+                return Ok((spec[..i].to_string(), n));
+            }
+        }
+    }
+    Err(format!("no such file: {spec}"))
+}
+
+/// Load and rasterise every part; returns the problem and the per-order sheet budget.
+pub fn prepare(specs: &[(String, usize)], s: &Settings, warn: &(dyn Fn(String) + Sync)) -> Result<(Problem, u32), String> {
+    let shapes: Vec<Shape> = specs
+        .par_iter()
+        .map(|(path, _)| {
+            let part = svg::Part::load(path, s.user_unit)?;
+            if !part.skipped.is_empty() {
+                warn(format!("{path}: ignoring <{}> for nesting (still exported)", part.skipped.iter().cloned().collect::<Vec<_>>().join(">, <")));
+            }
+            let label = std::path::Path::new(path).file_name().unwrap().to_string_lossy().to_string();
+            Ok(nest::build_shape(part, &s.angles, s.res, s.tolerance, s.spacing, s.holes, label))
+        })
+        .collect::<Result<_, String>>()?;
+    let items: Vec<u32> = specs.iter().enumerate().flat_map(|(i, (_, n))| std::iter::repeat_n(i as u32, *n)).collect();
+    if items.is_empty() {
+        return Err("nothing to place".into());
+    }
+    let pr = Problem::new(shapes, items, s.sheet.0, s.sheet.1, s.margin, s.res)?;
+    // sheet budget per order: what a greedy area-first nest needs, plus one spare
+    let kcap = pr.max_sheets_for_keys();
+    if kcap == 0 {
+        return Err("sheet grid too large for 32-bit keys; raise the resolution (res)".into());
+    }
+    let mut greedy: Vec<u32> = (0..pr.items.len() as u32).collect();
+    greedy.sort_by(|&x, &y| pr.shapes[pr.items[y as usize] as usize].area.partial_cmp(&pr.shapes[pr.items[x as usize] as usize].area).unwrap());
+    let gshapes: Vec<u32> = greedy.iter().map(|&i| pr.items[i as usize]).collect();
+    let gscore = pr.score(&gshapes, &nest::eval_one(&pr, &gshapes, (pr.items.len() as u32).min(kcap)));
+    if gscore.0 == u64::MAX {
+        return Err("parts need more sheets than 32-bit keys allow; raise the resolution (res)".into());
+    }
+    let smax = (gscore.0 as u32 + 1).min(kcap);
+    Ok((pr, smax))
+}
+
+pub fn evaluator<'a>(pr: &'a Problem, smax: u32, s: &Settings, warn: &dyn Fn(String)) -> Box<dyn Evaluator + 'a> {
+    let cpu = || Box::new(nest::Cpu { pr, smax, pop: rayon::current_num_threads() * 8 });
+    if s.mode == Mode::Cpu {
+        return cpu();
+    }
+    match gpu::Gpu::new(pr, s.population, smax, s.lanes) {
+        Ok(g) if s.mode == Mode::Gpu => Box::new(g),
+        Ok(g) => Box::new(gpu::Hybrid { gpu: g, pr, smax, frac_gpu: 0.4 }),
+        Err(e) => {
+            warn(format!("{e}; falling back to the CPU"));
+            cpu()
+        }
+    }
+}
+
+/// One placed part.
+#[derive(Clone, Debug)]
+pub struct Placed {
+    pub shape: u32,
+    pub copy: usize,
+    pub sheet: u32,
+    pub matrix: svg::M3,
+    pub angle: f64,
+    /// position in the placement sequence (the order the nester put it down)
+    pub step: usize,
+    pub label: String,
+}
+
+/// Placements of a result, sorted by item (stable labels), each carrying its placement step.
+pub fn placements(pr: &Problem, best: &Best) -> Vec<Placed> {
+    let mut idx: Vec<usize> = (0..best.perm.len()).collect();
+    idx.sort_by_key(|&k| best.perm[k]);
+    let mut copies = vec![0usize; pr.shapes.len()];
+    idx.iter()
+        .map(|&k| {
+            let shape = pr.items[best.perm[k] as usize];
+            let (sheet, matrix, angle) = pr.matrix(shape, best.keys[k]);
+            copies[shape as usize] += 1;
+            let copy = copies[shape as usize];
+            Placed { shape, copy, sheet, matrix, angle, step: k, label: format!("{} #{}", pr.shapes[shape as usize].label, copy) }
+        })
+        .collect()
+}
+
+/// Rows of the last sheet used, in mm from the sheet edge, per sheet.
+pub fn sheet_reach(pr: &Problem, best: &Best) -> Vec<f64> {
+    let mut r = vec![0.0f64; best.score.0 as usize];
+    for (&key, &i) in best.keys.iter().zip(&best.perm) {
+        let s = pr.items[i as usize];
+        let (sheet, ry, _, vs) = pr.decode(s, key);
+        r[sheet as usize] = r[sheet as usize].max((ry + pr.vt(s, vs)[1]) as f64 * pr.res + pr.margin);
+    }
+    r
+}
+
+fn json_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn json_m(m: &svg::M3) -> String {
+    format!("[{}, {}, {}, {}, {}, {}]", m[0][0], m[1][0], m[0][1], m[1][1], m[0][2], m[1][2])
+}
+
+/// Write sheet-N.svg files and placements.json; returns one summary line per sheet.
+pub fn export(pr: &Problem, best: &Best, out: &str, outline: bool) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{out}: {e}"))?;
+    let (sw, sh) = pr.sheet;
+    let placed = placements(pr, best);
+    let reach = sheet_reach(pr, best);
+    let mut json = String::new();
+    let _ = write!(json, "{{\n \"sheet_mm\": [{sw}, {sh}], \"margin_mm\": {}, \"res_mm\": {},\n \"placements\": [", pr.margin, pr.res);
+    for (n, p) in placed.iter().enumerate() {
+        let _ = write!(
+            json,
+            "{}\n  {{\"part\": {}, \"copy\": {}, \"sheet\": {}, \"angle\": {}, \"matrix\": {}}}",
+            if n > 0 { "," } else { "" },
+            json_str(&pr.shapes[p.shape as usize].part.path),
+            p.copy, p.sheet + 1, p.angle, json_m(&p.matrix)
+        );
+    }
+    json.push_str("\n ],\n \"sheets\": [");
+    let mut lines = vec![];
+    for k in 0..best.score.0 as usize {
+        let path = format!("{out}/sheet-{}.svg", k + 1);
+        let its: Vec<(&svg::Part, svg::M3, String)> =
+            placed.iter().filter(|p| p.sheet as usize == k).map(|p| (&pr.shapes[p.shape as usize].part, p.matrix, p.label.clone())).collect();
+        svg::write_sheet(&path, sw, sh, &its, outline).map_err(|e| format!("{path}: {e}"))?;
+        let used: f64 = placed.iter().filter(|p| p.sheet as usize == k).map(|p| pr.shapes[p.shape as usize].area).sum();
+        lines.push(format!("{path}: {} part(s), used to {:.1} of {sh:.1} mm, {:.0}% of the sheet area", its.len(), reach[k], 100.0 * used / (sw * sh)));
+        let _ = write!(json, "{}\n  {{\"file\": {}, \"parts\": {}, \"used_height_mm\": {}, \"utilisation\": {}}}", if k > 0 { "," } else { "" }, json_str(&path), its.len(), reach[k], used / (sw * sh));
+    }
+    json.push_str("\n ]\n}\n");
+    std::fs::write(format!("{out}/placements.json"), json).map_err(|e| e.to_string())?;
+    Ok(lines)
+}
+
+/// Full-resolution check of a result; Err describes what failed.
+pub fn check(pr: &Problem, best: &Best) -> Result<(), String> {
+    let placed: Vec<(u32, u32, svg::M3)> = placements(pr, best).iter().map(|p| (p.shape, p.sheet, p.matrix)).collect();
+    let (oob, bad) = nest::check(pr, &placed, 0.01, 0.02);
+    if oob > 0.01 || bad.iter().any(|b| b.2 > 0.01) {
+        return Err(format!("CHECK FAILED: out of bounds by {oob:.3} mm, overlaps {bad:?}"));
+    }
+    Ok(())
+}
+
+/// Records every improvement of a search (for animations): part outlines once, then one frame per new best.
+pub struct Trace {
+    out: String,
+}
+
+impl Trace {
+    pub fn new(pr: &Problem) -> Trace {
+        let mut out = String::new();
+        let _ = write!(out, "{{\n \"sheet_mm\": [{}, {}], \"margin_mm\": {},\n \"shapes\": [", pr.sheet.0, pr.sheet.1, pr.margin);
+        for (i, s) in pr.shapes.iter().enumerate() {
+            let polys: Vec<String> = s
+                .part
+                .polylines(0.05)
+                .iter()
+                .map(|(p, c)| {
+                    let q = crate::geom::rdp(p, 0.05);
+                    format!("{{\"closed\": {c}, \"pts\": [{}]}}", q.iter().map(|v| format!("[{:.3},{:.3}]", v[0], v[1])).collect::<Vec<_>>().join(","))
+                })
+                .collect();
+            let _ = write!(out, "{}\n  {{\"label\": {}, \"polylines\": [{}]}}", if i > 0 { "," } else { "" }, json_str(&s.label), polys.join(","));
+        }
+        out.push_str("\n ],\n \"frames\": [");
+        Trace { out }
+    }
+
+    pub fn record(&mut self, pr: &Problem, p: &nest::Progress) {
+        let first = self.out.ends_with('[');
+        let placed = placements(pr, p.best);
+        let items: Vec<String> = placed
+            .iter()
+            .map(|q| format!("{{\"shape\": {}, \"sheet\": {}, \"step\": {}, \"matrix\": {}}}", q.shape, q.sheet, q.step, json_m(&q.matrix)))
+            .collect();
+        let _ = write!(
+            self.out,
+            "{}\n  {{\"t\": {:.4}, \"generation\": {}, \"evaluated\": {}, \"sheets\": {}, \"reach_mm\": {:.2}, \"items\": [{}]}}",
+            if first { "" } else { "," },
+            p.elapsed, p.generation, p.evaluated, p.best.score.0, sheet_reach(pr, p.best).last().copied().unwrap_or(0.0), items.join(", ")
+        );
+    }
+
+    pub fn finish(mut self, path: &str) -> Result<(), String> {
+        self.out.push_str("\n ]\n}\n");
+        std::fs::write(path, self.out).map_err(|e| format!("{path}: {e}"))
+    }
+}

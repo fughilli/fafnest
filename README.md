@@ -1,0 +1,134 @@
+# fafnest: Fast As F#$& Nester
+
+Nest SVG parts onto sheets for laser cutting / CNC, as tightly as a raster lets you, as fast as your GPU and
+every CPU core can go. Parts are decimated for speed, packed on bit grids, and the result is exported with the
+**original full-resolution curves**: every part's source elements are copied verbatim into the sheet under one
+affine transform, so arcs stay arcs and engraving layers keep their colours.
+
+![seven lamp kits nesting](media/lamp-7kits-search.gif)
+
+*Seven kits of a braided-coil lamp (147 parts) on one 48 × 30 in sheet, best-so-far layout over a 90 s run.
+A hand-made strip layout fit six.*
+
+![one kit, placement order](media/lamp-kit-build.gif)
+
+*One kit (21 parts) on an 8 × 30 in strip, assembled in the order the nester places the parts.*
+
+## Three ways to run it
+
+| | what | speed (21 lamp parts, 8 × 30 in, 0.5 mm grid, Apple M4) |
+|---|---|---|
+| `fafnest` (Rust CLI) | GPU (wgpu: Metal / Vulkan / DX12) and all CPU cores together | **~2700 nests/s** |
+| `fafnest-gui` (Rust) | the same engine with a live view, cross-platform (egui) | same |
+| `fafnest-py` (Python) | numpy/scipy FFT reference implementation, small and readable | ~2 nests/s |
+
+A "nest" is one complete placement of every part for one candidate part order; the search evaluates as many
+orders as it can in the time budget and keeps the best.
+
+## Install
+
+```sh
+# Rust CLI + GUI (stable Rust >= 1.86)
+cd rust && cargo install --path .          # installs fafnest and fafnest-gui
+
+# Python reference
+pip install ".[fast]"                      # numpy (+ scipy for faster FFTs)
+```
+
+## Use
+
+```sh
+fafnest examples/lamp/*.svg --sheet 203.2x762 --spacing 0 --time 20 -o nested
+fafnest gear.svg:10 bracket.svg:4 --sheet 24x12 --units in --spacing 0.04 --rotations 8 -o out
+fafnest-gui examples/lamp/*.svg            # or start empty and drop SVGs on the window
+```
+
+Each input SVG is one rigid part; `part.svg:N` places N copies. Output: `sheet-1.svg`, `sheet-2.svg`, ... plus
+`placements.json` (part, copy, sheet, rotation, and the 2×3 matrix applied to it, in mm). Units come from the
+SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--user-unit`).
+
+| option | default | |
+|---|---|---|
+| `--sheet WxH`, `--units mm\|cm\|in` | mm | sheet size |
+| `--margin` | 3 mm | keep-out band along the sheet edges |
+| `--spacing` | 1 mm | minimum gap between parts (0 = parts may touch and share a kerf) |
+| `--res` | 0.5 mm | raster cell; smaller packs tighter and runs slower |
+| `--tolerance` | 0.25 mm | decimation tolerance of the nesting proxy |
+| `--rotations N` / `--angles a,b,..` | 4 | rotations to try |
+| `--holes` | off | let small parts nest inside other parts' holes |
+| `--time` | 10 s | search budget |
+| `--cpu` / `--gpu-only` | hybrid | pick the engine |
+| `--trace trace.json` | | record every improvement (for animations) |
+
+After nesting, the result is **checked on the full-resolution geometry** (curves flattened to 0.01 mm): every
+part inside the margins and no two parts overlapping. A failed check exits non-zero.
+
+## How it works
+
+1. **Decimate.** Curves are flattened (arcs become ≤45° cubics, then chords within `tolerance/2`) and simplified
+   with Ramer-Douglas-Peucker (point-to-segment distance, another `tolerance/2`).
+2. **Rasterise conservatively.** Each rotation of each part becomes a bitmap: pixel-centre fill of the closed
+   contours plus every pixel any edge passes through (exact supercover), then grown by `tolerance` so it covers
+   the full-resolution part. A second copy grown by `spacing` is what gets stamped into the sheet, so neighbours
+   keep the gap exactly. Rotations with identical masks are dropped.
+3. **Place.** Parts go down one at a time. For the next part, every rotation and every grid position is a
+   candidate; the winner is first-fit over sheets, then lowest reach (row + height), then leftmost.
+   - *Python:* the collision test for all positions at once is a cross-correlation of the sheet's occupancy grid
+     with the part mask, computed with real FFTs; zero entries are free positions.
+   - *Rust:* sheets are bit-packed `u32` rows; a candidate is tested word by word (shifted mask AND occupancy),
+     starting from the mask row that collided last time. Two exact prunings do most of the work:
+     a per-sheet-row table of the longest free run rejects whole rows when any mask row's longest solid run
+     cannot fit, and when a mask row's end pixel lands on an occupied run the scan jumps past that run
+     (`countTrailingZeros` on the inverted word).
+4. **Search part orders.** A (μ+λ) evolution: a population of orders is nested in one batch, the best few are
+   mutated (swaps, moves, reversals) into the next generation. Generation size adapts so a generation takes about
+   a second, so big jobs still iterate.
+5. **Export.** Each part's original SVG elements go into the sheet under `matrix(placement × viewBox scale)`, with
+   ids prefixed per copy so `url(#...)` references don't collide.
+
+### GPU
+
+The GPU evaluator nests a whole population at once: every order has its own stack of bit-packed sheets in GPU
+memory, and one command buffer per generation holds three dispatches per placement step: `search` (a
+workgroup per order × rotation sweeps rows top-down, lanes scan x with the same prunings, early exit against the
+best key so far, `atomicMin` on a packed 32-bit key), `stamp` (ORs the winner's spacing mask into the grid) and
+`runs` (refreshes the free-run table of the touched rows). There is no CPU round trip until the generation is
+done. `--verify-gpu` checks that GPU and CPU give identical keys for random orders.
+
+Honest numbers: this greedy, branchy search suits CPUs well, and on an M4 the GPU alone (~1200 nests/s) is
+slower than the ten CPU cores (~2000 nests/s). The default hybrid mode splits every generation between both,
+sized by their measured rates, for ~2700 nests/s. Tiny generations stay on the CPU, since a GPU batch has a fixed
+latency of three dispatches per part.
+
+## Animations
+
+```sh
+fafnest examples/lamp/*.svg --sheet 203.2x762 --spacing 0 --time 20 --trace trace.json
+python3 tools/animate.py trace.json -o media/lamp      # needs rsvg-convert and ffmpeg
+```
+
+writes `lamp-search.mp4/.gif` (the best nest morphing between improvements, with the real search clock) and
+`lamp-build.mp4/.gif` (the final nest assembled in placement order).
+
+![GUI](media/gui.png)
+
+## Limitations
+
+- Rotations only, no mirroring (parts with engraving must not be flipped anyway).
+- `<text>`, `<image>` and `<use>` are ignored when building the nesting mask (they are still exported).
+  Convert text to paths if it reaches outside the part outline.
+- CSS class names in `<style>` blocks are not namespaced per part.
+- With `--holes`, every closed contour inside a part is treated as a hole; don't use it when parts carry
+  closed engraving shapes.
+- Placement is greedy bottom-left; trying more rotations is not always better (a tilted part can reach less
+  far now and waste space later).
+
+## Repository
+
+- `rust/`: the `fafnest` and `fafnest-gui` crate (library + binaries).
+- `fafnest/`: the Python reference package (`python -m fafnest` / `fafnest-py`).
+- `examples/lamp/`: 21 laser-cut parts of a braided-coil lamp (cut red, engrave blue). `examples/make_parts.py`
+  generates synthetic test parts.
+- `tools/animate.py`: trace → MP4/GIF.
+
+MIT licensed.

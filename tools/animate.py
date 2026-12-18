@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Render animations from a fafnest --trace file.
+
+    fafnest parts/*.svg --sheet 8x30 --units in --trace trace.json
+    python3 tools/animate.py trace.json -o media/lamp        # -> lamp-search.mp4/.gif, lamp-build.mp4/.gif
+
+search: the best nest so far, morphing between successive improvements (parts glide and rotate about their
+        centroids), with the real search clock and counters.
+build:  the final nest assembled in placement order, each part sliding in against the packing direction.
+
+Needs rsvg-convert (librsvg) and ffmpeg on PATH."""
+import argparse
+import colorsys
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+BG, SHEET, MARGIN_LINE, TEXT = "#16181d", "#262a33", "#3a404c", "#c9d1d9"
+
+
+def area(p):
+    return abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(p, p[1:] + p[:1]))) / 2
+
+
+def color(i):
+    r, g, b = colorsys.hsv_to_rgb((i * 0.618034) % 1, 0.55, 0.95)
+    return "#%02x%02x%02x" % (int(r * 255), int(g * 255), int(b * 255))
+
+
+def shape_defs(shapes):
+    """<defs> with one group per shape: translucent fill (outline minus holes, even-odd) + outline strokes."""
+    out, cent = [], []
+    for i, s in enumerate(shapes):
+        closed = sorted([p["pts"] for p in s["polylines"] if p["closed"] and len(p["pts"]) >= 3], key=lambda p: -area(p))
+        d = lambda p, z: "M" + " L".join("%.2f,%.2f" % (x, y) for x, y in p) + (" Z" if z else "")
+        fill = ""
+        if closed:
+            a0 = area(closed[0])
+            rings = [closed[0]] + [p for p in closed[1:] if area(p) < 0.98 * a0]
+            fill = '<path d="%s" fill="%s" fill-opacity="0.28" fill-rule="evenodd"/>' % (" ".join(d(p, True) for p in rings), color(i))
+            xs, ys = zip(*closed[0])
+            cent.append(((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2))
+        else:
+            pts = [q for p in s["polylines"] for q in p["pts"]]
+            cent.append((sum(q[0] for q in pts) / len(pts), sum(q[1] for q in pts) / len(pts)))
+        strokes = "".join('<path d="%s"/>' % d(p["pts"], p["closed"]) for p in s["polylines"])
+        out.append('<g id="s%d">%s<g fill="none" stroke="%s" stroke-width="0.45" stroke-linejoin="round">%s</g></g>' % (i, fill, color(i), strokes))
+    return "<defs>%s</defs>" % "".join(out), cent
+
+
+class Canvas:
+    """Sheet layout on the frame: tall sheets are shown rotated to landscape; multiple sheets stack."""
+
+    def __init__(self, sheet, nsheets, width, hud):
+        self.W, self.H = sheet
+        self.rot = self.H > self.W
+        lw, lh = (self.H, self.W) if self.rot else (self.W, self.H)
+        self.gap = 0.04 * lh
+        self.pad = 24
+        self.k = (width - 2 * self.pad) / lw
+        self.n = nsheets
+        self.width = width
+        self.hud = hud
+        self.height = int(round(hud + 2 * self.pad + self.k * (nsheets * lh + (nsheets - 1) * self.gap)))
+        self.lh = lh
+
+    def sheet_xf(self, k):
+        """SVG transform mapping sheet k's mm coordinates into the frame."""
+        oy = self.hud + self.pad + self.k * k * (self.lh + self.gap)
+        if self.rot:   # sheet (x, y) -> frame (y, W - x): packing direction (toward y = 0) points left
+            return "translate(%.3f %.3f) scale(%.6f) matrix(0 -1 1 0 0 %.6f)" % (self.pad, oy, self.k, self.W)
+        return "translate(%.3f %.3f) scale(%.6f)" % (self.pad, oy, self.k)
+
+    def frame(self, defs, items, hud_text, m):
+        out = ['<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%d" height="%d">' % (self.width, self.height),
+               defs, '<rect width="100%%" height="100%%" fill="%s"/>' % BG]
+        for k in range(self.n):
+            out.append('<g transform="%s"><rect width="%g" height="%g" rx="2" fill="%s"/>'
+                       '<rect x="%g" y="%g" width="%g" height="%g" fill="none" stroke="%s" stroke-width="0.6" stroke-dasharray="3 3"/></g>'
+                       % (self.sheet_xf(k), self.W, self.H, SHEET, m, m, self.W - 2 * m, self.H - 2 * m, MARGIN_LINE))
+        for sheet, shape, M in items:
+            out.append('<g transform="%s"><use xlink:href="#s%d" transform="matrix(%s)"/></g>'
+                       % (self.sheet_xf(sheet), shape, " ".join("%.5f" % v for v in M)))
+        out.append('<text x="%d" y="%d" font-family="Helvetica, Arial, sans-serif" font-size="%d" fill="%s">%s</text>'
+                   % (self.pad, int(self.hud * 0.7), int(self.hud * 0.42), TEXT, hud_text))
+        out.append("</svg>")
+        return "".join(out)
+
+
+def decompose(M, c):
+    """matrix [a b c d e f] -> (angle rad, position of the shape-local point c)."""
+    a, b, cc, d, e, f = M
+    return math.atan2(b, a), (a * c[0] + cc * c[1] + e, b * c[0] + d * c[1] + f)
+
+
+def compose(ang, pos, c):
+    ca, sa = math.cos(ang), math.sin(ang)
+    return [ca, sa, -sa, ca, pos[0] - (ca * c[0] - sa * c[1]), pos[1] - (sa * c[0] + ca * c[1])]
+
+
+def ease(t):
+    return t * t * (3 - 2 * t)
+
+
+def lerp_angle(a, b, t):
+    d = (b - a + math.pi) % (2 * math.pi) - math.pi
+    return a + d * t
+
+
+def hud(t, ev, sheets, reach):
+    return "fafnest  ·  t = %.2f s  ·  %s nests  ·  %d sheet%s  ·  %.0f mm" % (t, format(ev, ","), sheets, "" if sheets == 1 else "s", reach)
+
+
+def search_frames(tr, cent, tween, hold, end_hold):
+    fr = tr["frames"]
+    out = []
+    for k, f in enumerate(fr):
+        items = [(it["sheet"], it["shape"], it["matrix"]) for it in f["items"]]
+        if k > 0:
+            p = fr[k - 1]
+            for j in range(1, tween):
+                t = ease(j / tween)
+                its = []
+                for a, b in zip(p["items"], f["items"]):
+                    c = cent[b["shape"]]
+                    if a["sheet"] != b["sheet"]:
+                        its.append((b["sheet"] if t > 0.5 else a["sheet"], b["shape"], b["matrix"] if t > 0.5 else a["matrix"]))
+                        continue
+                    (aa, ap), (ba, bp) = decompose(a["matrix"], c), decompose(b["matrix"], c)
+                    pos = (ap[0] + (bp[0] - ap[0]) * t, ap[1] + (bp[1] - ap[1]) * t)
+                    its.append((b["sheet"], b["shape"], compose(lerp_angle(aa, ba, t), pos, c)))
+                tt = p["t"] + (f["t"] - p["t"]) * t
+                ev = int(p["evaluated"] + (f["evaluated"] - p["evaluated"]) * t)
+                out.append((its, hud(tt, ev, f["sheets"], p["reach_mm"] + (f["reach_mm"] - p["reach_mm"]) * t)))
+        for _ in range(end_hold if k == len(fr) - 1 else hold):
+            out.append((items, hud(f["t"], f["evaluated"], f["sheets"], f["reach_mm"])))
+    return out
+
+
+def build_frames(tr, cent, travel, stagger, end_hold):
+    f = tr["frames"][-1]
+    W, H = tr["sheet_mm"]
+    order = sorted(f["items"], key=lambda it: it["step"])
+    total = (len(order) - 1) * stagger + travel + end_hold
+    out = []
+    for n in range(total):
+        its = []
+        for k, it in enumerate(order):
+            t = (n - k * stagger) / travel
+            if t <= 0:
+                continue
+            t = min(t, 1.0)
+            ang, pos = decompose(it["matrix"], cent[it["shape"]])
+            dist = (1 - ease(t)) * (H * 1.05)            # arrive from beyond the far edge, against the packing direction
+            its.append((it["sheet"], it["shape"], compose(ang, (pos[0], pos[1] + dist), cent[it["shape"]])))
+        placed = sum(1 for k in range(len(order)) if n - k * stagger >= travel)
+        out.append((its, "fafnest  ·  placing %d / %d  ·  best of %s nests in %.2f s" % (placed, len(order), format(f["evaluated"], ","), f["t"])))
+    return out
+
+
+def render(name, frames, canvas, defs, margin, fps, out, gif_width):
+    tmp = tempfile.mkdtemp(prefix="fafnest-anim-")
+    try:
+        def one(k):
+            svg = os.path.join(tmp, "f%05d.svg" % k)
+            with open(svg, "w") as fh:
+                fh.write(canvas.frame(defs, frames[k][0], frames[k][1], margin))
+            subprocess.run(["rsvg-convert", "-b", BG, "-o", os.path.join(tmp, "f%05d.png" % k), svg], check=True)
+            os.remove(svg)
+        with ThreadPoolExecutor(os.cpu_count() or 4) as ex:
+            list(ex.map(one, range(len(frames))))
+        pattern = os.path.join(tmp, "f%05d.png")
+        mp4, gif = "%s-%s.mp4" % (out, name), "%s-%s.gif" % (out, name)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-framerate", str(fps), "-i", pattern, "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-crf", "20", mp4], check=True)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-framerate", str(fps), "-i", pattern, "-vf",
+                        "fps=%d,scale=%d:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=sierra2_4a" % (min(fps, 25), gif_width),
+                        gif], check=True)
+        print("%s: %d frames -> %s, %s" % (name, len(frames), mp4, gif))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("trace")
+    ap.add_argument("-o", "--out", default="fafnest", help="output prefix (default: fafnest)")
+    ap.add_argument("--width", type=int, default=1600, help="frame width in px")
+    ap.add_argument("--gif-width", type=int, default=900)
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--only", choices=("search", "build"))
+    a = ap.parse_args()
+    for tool in ("rsvg-convert", "ffmpeg"):
+        if not shutil.which(tool):
+            sys.exit("%s not found on PATH" % tool)
+    tr = json.load(open(a.trace))
+    if not tr["frames"]:
+        sys.exit("trace has no frames")
+    defs, cent = shape_defs(tr["shapes"])
+    nsheets = max(f["sheets"] for f in tr["frames"])
+    canvas = Canvas(tr["sheet_mm"], nsheets, a.width, hud=56)
+    d = os.path.dirname(a.out)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    if a.only in (None, "search"):
+        render("search", search_frames(tr, cent, tween=12, hold=6, end_hold=60), canvas, defs, tr["margin_mm"], a.fps, a.out, a.gif_width)
+    if a.only in (None, "build"):
+        render("build", build_frames(tr, cent, travel=14, stagger=max(1, round(240 / len(tr["frames"][-1]["items"]))), end_hold=60), canvas, defs, tr["margin_mm"], a.fps, a.out, a.gif_width)
+
+
+if __name__ == "__main__":
+    main()

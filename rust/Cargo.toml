@@ -1,0 +1,43 @@
+[package]
+name = "fafnest"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.86"
+license = "MIT"
+description = "GPU-accelerated raster nesting of SVG parts (wgpu), exporting the original full-resolution curves"
+repository = "https://github.com/fughilli/fafnest"
+keywords = ["nesting", "laser", "cnc", "svg", "gpu"]
+categories = ["command-line-utilities", "graphics"]
+
+[lib]
+name = "fafnest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fafnest"
+path = "src/main.rs"
+
+[[bin]]
+name = "fafnest-gui"
+path = "src/bin/fafnest-gui.rs"
+required-features = ["gui"]
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd", "dep:earcutr"]
+
+[dependencies]
+wgpu = "24"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+roxmltree = "0.20"
+rayon = "1.10"
+clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "0.31", optional = true }
+rfd = { version = "0.15", optional = true }
+earcutr = { version = "0.4", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
