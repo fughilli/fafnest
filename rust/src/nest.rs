@@ -17,6 +17,10 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 pub const NONE: u32 = u32::MAX;
+/// An order entry is `shape | gene << GENE_SHIFT`: gene 0 lets the placement rule choose among the shape's base
+/// rotations, gene g > 0 fixes it to variant slot g - 1 (any rotation, including the per-part angle pool).
+pub const GENE_SHIFT: u32 = 16;
+pub const SHAPE_MASK: u32 = (1 << GENE_SHIFT) - 1;
 pub const EMPTY_ROW: u32 = u32::MAX;
 
 fn longest_run(it: impl Iterator<Item = bool>) -> u32 {
@@ -56,6 +60,8 @@ pub struct Variant {
     /// the part's bounding-box centre after this rotation, in the same frame as `origin` (mm); the angle tree
     /// lines rotations up on it
     pub pivot: P,
+    /// one of the base rotations (the placement rule's own choices), not only the search's per-part angle pool
+    pub base: bool,
 }
 
 pub struct Shape {
@@ -66,8 +72,9 @@ pub struct Shape {
 }
 
 /// Decimate (flatten at tol/2, RDP at tol/2), rasterise each rotation conservatively, grow by tol (test mask)
-/// and by tol + spacing (stamp mask). Rotations producing identical masks are dropped.
-pub fn build_shape(part: Part, angles: &[f64], res: f64, tol: f64, spacing: f64, holes: bool, label: String) -> Shape {
+/// and by tol + spacing (stamp mask). Rotations producing identical masks are dropped. `angles` are the base
+/// rotations, `pool` further angles only the search assigns to individual parts; variants come base first.
+pub fn build_shape(part: Part, angles: &[f64], pool: &[f64], res: f64, tol: f64, spacing: f64, holes: bool, label: String) -> Shape {
     let polys: Vec<(Vec<P>, bool)> = part.polylines(tol / 2.0).into_iter().map(|(p, c)| (geom::rdp(&p, tol / 2.0), c)).collect();
     let centre = {
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
@@ -77,9 +84,10 @@ pub fn build_shape(part: Part, angles: &[f64], res: f64, tol: f64, spacing: f64,
         }
         [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0]
     };
-    let made: Vec<Variant> = angles
+    let all: Vec<(f64, bool)> = angles.iter().map(|&a| (a, true)).chain(pool.iter().map(|&a| (a, false))).collect();
+    let made: Vec<Variant> = all
         .par_iter()
-        .map(|&a| {
+        .map(|&(a, is_base)| {
             let r = svg::rot3(a);
             let rp: Vec<(Vec<P>, bool)> = polys.iter().map(|(p, c)| (p.iter().map(|q| svg::apply(&r, *q)).collect(), *c)).collect();
             let mut lo = [f64::INFINITY; 2];
@@ -91,7 +99,7 @@ pub fn build_shape(part: Part, angles: &[f64], res: f64, tol: f64, spacing: f64,
             let base = geom::rasterize(&rp, lo, res, holes);
             let (test, p1) = geom::dilate(&base, tol / res);
             let (stamp, p2) = geom::dilate(&test, spacing / res);
-            Variant { angle: a, test, stamp, spad: p2, origin: [lo[0] - p1 as f64 * res, lo[1] - p1 as f64 * res], pivot: svg::apply(&r, centre) }
+            Variant { angle: a, test, stamp, spad: p2, origin: [lo[0] - p1 as f64 * res, lo[1] - p1 as f64 * res], pivot: svg::apply(&r, centre), base: is_base }
         })
         .collect();
     let area = {
@@ -135,7 +143,7 @@ pub struct Problem {
     /// row: leftmost set pixel (EMPTY_ROW if none), then rightmost, then the longest run of set pixels
     /// ("need": a sheet row whose longest free run is shorter cannot host that mask row anywhere)
     pub vtab: Vec<u32>,
-    /// per shape: [first variant, variant count]
+    /// per shape: [first variant, variant count, base variant count (the first ones), 0]
     pub stab: Vec<u32>,
     pub max_stamp_words: u32,
     pub max_stamp_rows: u32,
@@ -143,6 +151,9 @@ pub struct Problem {
     /// of ww words) at base_off and its per-row loss (w - longest free run) at base_off + h * ww
     pub irregular: bool,
     pub base_off: u32,
+    /// per shape: the gene to start from: 0 (the rule's choice of base rotation) when a base rotation fits on an
+    /// empty sheet, else the first per-part angle that does
+    pub default_gene: Vec<u32>,
 }
 
 impl Problem {
@@ -155,10 +166,11 @@ impl Problem {
         let (w, h) = (w as u32, h as u32);
         for s in shapes.iter_mut() {
             s.variants.retain(|v| v.test.h as u32 <= h && v.test.w as u32 <= w);
+            s.variants.sort_by_key(|v| !v.base); // stable: base rotations first, each group in angle order
         }
         let (mut masks, mut vtab, mut stab, mut msw, mut msr) = (vec![], vec![], vec![], 0u32, 0u32);
         for s in &shapes {
-            stab.extend([(vtab.len() / 12) as u32, s.variants.len() as u32]);
+            stab.extend([(vtab.len() / 12) as u32, s.variants.len() as u32, s.variants.iter().filter(|v| v.base).count() as u32, 0]);
             for v in &s.variants {
                 let (mw, t) = v.test.packed();
                 let (smw, st) = v.stamp.packed();
@@ -216,13 +228,22 @@ impl Problem {
             max_stamp_rows: msr,
             irregular,
             base_off,
+            default_gene: vec![],
         };
         // a shape with no free position on an empty sheet never will have one: give it no variants in the tables,
         // so neither evaluator searches for it again
         for k in 0..pr.shapes.len() {
-            if eval_one(&pr, &[k as u32], 1)[0] == NONE {
-                pr.stab[k * 2 + 1] = 0;
+            let n = pr.stab[k * 4 + 1];
+            let gene = if eval_one(&pr, &[k as u32], 1)[0] != NONE {
+                Some(0)
+            } else {
+                (pr.stab[k * 4 + 2]..n).map(|v| v + 1).find(|g| eval_one(&pr, &[k as u32 | g << GENE_SHIFT], 1)[0] != NONE)
+            };
+            if gene.is_none() {
+                pr.stab[k * 4 + 1] = 0;
+                pr.stab[k * 4 + 2] = 0;
             }
+            pr.default_gene.push(gene.unwrap_or(0));
         }
         Ok(pr)
     }
@@ -235,7 +256,32 @@ impl Problem {
 
     /// Whether a shape fits on an empty sheet at all.
     pub fn fits(&self, shape: u32) -> bool {
-        self.stab[shape as usize * 2 + 1] > 0
+        self.stab[shape as usize * 4 + 1] > 0
+    }
+
+    /// Variant slots of a shape: all of them, and the base ones (the first).
+    pub fn counts(&self, shape: u32) -> (u32, u32) {
+        (self.stab[shape as usize * 4 + 1], self.stab[shape as usize * 4 + 2])
+    }
+
+    /// An order entry's shape and the variant slots the placement rule may choose from.
+    pub fn slots(&self, entry: u32) -> (u32, std::ops::Range<u32>) {
+        let (shape, gene) = (entry & SHAPE_MASK, entry >> GENE_SHIFT);
+        let (n, nb) = self.counts(shape);
+        let r = match gene {
+            0 => 0..nb,
+            g if g <= n => g - 1..g,
+            _ => 0..0,
+        };
+        (shape, r)
+    }
+
+    /// Whether any shape has rotations beyond its base ones: only then do genes matter.
+    pub fn has_pool(&self) -> bool {
+        (0..self.shapes.len() as u32).any(|k| {
+            let (n, nb) = self.counts(k);
+            n > nb
+        })
     }
 
     /// Largest sheet count whose keys fit in u32.
@@ -246,7 +292,7 @@ impl Problem {
     }
 
     pub fn vt(&self, shape: u32, vs: u32) -> &[u32] {
-        let v = (self.stab[shape as usize * 2] + vs) as usize;
+        let v = (self.stab[shape as usize * 4] + vs) as usize;
         &self.vtab[v * 12..v * 12 + 12]
     }
 
@@ -390,10 +436,10 @@ pub fn eval_one(pr: &Problem, order: &[u32], smax: u32) -> Vec<u32> {
     let (mut occ, mut loss) = fresh(pr, smax);
     let mut nsheets = 0u32;
     let mut keys = Vec::with_capacity(order.len());
-    for &shape in order {
-        let vc = pr.stab[shape as usize * 2 + 1];
+    for &entry in order {
+        let (shape, slots) = pr.slots(entry);
         let mut best = NONE;
-        for vs in 0..vc {
+        for vs in slots {
             let t = pr.vt(shape, vs);
             let (vh, vw) = (t[1] as usize, t[2] as usize);
             let need = &pr.masks[t[9] as usize + 2 * vh..t[9] as usize + 3 * vh];
@@ -529,7 +575,10 @@ pub type Score = (u64, u64, u64, u64);
 
 #[derive(Clone)]
 pub struct Best {
+    /// the order: item indices in placement sequence
     pub perm: Vec<u32>,
+    /// per item (not per position): 0 = the placement rule picks among the base rotations, g = variant slot g - 1
+    pub genes: Vec<u32>,
     pub keys: Vec<u32>,
     pub score: Score,
     pub evaluated: u64,
@@ -544,8 +593,108 @@ pub struct Progress<'b> {
     pub improved: bool,
 }
 
-/// (mu + lambda) evolution over part orders: each generation the whole population is evaluated in one batch.
-/// Runs until `budget` seconds pass or `stop` is set.
+/// Order entries (see `GENE_SHIFT`) of a member.
+pub fn entries(pr: &Problem, perm: &[u32], genes: &[u32]) -> Vec<u32> {
+    perm.iter().map(|&i| pr.items[i as usize] | genes[i as usize] << GENE_SHIFT).collect()
+}
+
+/// What the rotation-gene mutations need to know about each shape.
+struct GeneInfo {
+    /// per shape: variant slots sorted by angle (a "nudge" moves to a neighbouring angle)
+    ring: Vec<Vec<u32>>,
+    /// per shape: (angle in [0, 360), slot) of every variant
+    angle: Vec<Vec<(f64, u32)>>,
+    /// per shape: (long, short) side of its unrotated mask, to group look-alike parts (a set of ribs)
+    dims: Vec<(f64, f64)>,
+}
+
+impl GeneInfo {
+    fn new(pr: &Problem) -> GeneInfo {
+        let n = pr.shapes.len() as u32;
+        let angle: Vec<Vec<(f64, u32)>> = (0..n)
+            .map(|k| (0..pr.counts(k).0).map(|v| (pr.shapes[k as usize].variants[v as usize].angle.rem_euclid(360.0), v)).collect())
+            .collect();
+        let ring = angle
+            .iter()
+            .map(|a| {
+                let mut a = a.clone();
+                a.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+                a.into_iter().map(|x| x.1).collect()
+            })
+            .collect();
+        let dims = pr
+            .shapes
+            .iter()
+            .map(|s| s.variants.first().map_or((0.0, 0.0), |v| (v.test.w.max(v.test.h) as f64, v.test.w.min(v.test.h) as f64)))
+            .collect();
+        GeneInfo { ring, angle, dims }
+    }
+
+    /// The slot of a shape whose angle is closest to `a` degrees.
+    fn nearest(&self, shape: u32, a: f64) -> Option<u32> {
+        let d = |x: f64| ((x - a).rem_euclid(360.0)).min((a - x).rem_euclid(360.0));
+        self.angle[shape as usize].iter().min_by(|x, y| d(x.0).partial_cmp(&d(y.0)).unwrap()).map(|x| x.1)
+    }
+
+    fn alike(&self, a: u32, b: u32) -> bool {
+        let ((la, sa), (lb, sb)) = (self.dims[a as usize], self.dims[b as usize]);
+        (la - lb).abs() <= 0.15 * la.max(lb) && (sa - sb).abs() <= 0.25 * sa.max(sb)
+    }
+}
+
+/// Change rotation genes: one item back to the rule's choice, to any rotation, or near the rotation it was placed
+/// at in the parent; or a whole group of look-alike parts (say, a set of ribs) to one shared tilt, optionally
+/// alternating with its half turn along the placement order, so they can nest as a parallel array.
+fn mutate_gene(pr: &Problem, gi: &GeneInfo, perm: &[u32], keys: &[u32], genes: &mut [u32], rng: &mut Rng) {
+    let i = rng.below(genes.len());
+    let shape = pr.items[i];
+    let ring = &gi.ring[shape as usize];
+    if ring.len() < 2 {
+        return;
+    }
+    // the slot it has now: fixed by its gene, or where the rule put it in the parent
+    let pos = perm.iter().position(|&p| p as usize == i).unwrap();
+    let cur = match genes[i] {
+        0 if keys[pos] != NONE => keys[pos] % pr.vmax,
+        0 => ring[rng.below(ring.len())],
+        g => g - 1,
+    };
+    let nudge = |rng: &mut Rng| {
+        let at = ring.iter().position(|&v| v == cur).unwrap_or(0) as i64;
+        let step = 1 + rng.below(3) as i64;
+        ring[(at + if rng.unit() < 0.5 { step } else { -step }).rem_euclid(ring.len() as i64) as usize]
+    };
+    let u = rng.unit();
+    if u < 0.4 {
+        // a shared tilt for every part like this one: its current angle, nudged or not, or any angle
+        let theta = if rng.unit() < 0.3 { gi.angle[shape as usize][rng.below(ring.len())].0 } else {
+            let s = if rng.unit() < 0.5 { cur } else { nudge(rng) };
+            gi.angle[shape as usize].iter().find(|x| x.1 == s).unwrap().0
+        };
+        let alternate = rng.unit() < 0.5;
+        let mut k = 0;
+        for &p in perm {
+            let other = pr.items[p as usize];
+            if gi.alike(shape, other) {
+                let a = theta + if alternate && k % 2 == 1 { 180.0 } else { 0.0 };
+                if let Some(v) = gi.nearest(other, a) {
+                    genes[p as usize] = v + 1;
+                }
+                k += 1;
+            }
+        }
+    } else if u < 0.55 {
+        genes[i] = 0;
+    } else if u < 0.7 {
+        genes[i] = ring[rng.below(ring.len())] + 1;
+    } else {
+        genes[i] = nudge(rng) + 1;
+    }
+}
+
+/// (mu + lambda) evolution over part orders and, when the problem has a per-part angle pool, per-part rotation
+/// genes: each generation the whole population is evaluated in one batch. Runs until `budget` seconds pass or
+/// `stop` is set.
 pub fn search(
     pr: &Problem,
     ev: &mut dyn Evaluator,
@@ -556,6 +705,8 @@ pub fn search(
 ) -> Best {
     let n = pr.items.len();
     let mut rng = Rng::new(seed);
+    let pool = pr.has_pool();
+    let gi = GeneInfo::new(pr);
     let area: Vec<f64> = pr.items.iter().map(|&s| pr.shapes[s as usize].area).collect();
     let dim: Vec<f64> = pr.items.iter().map(|&s| pr.shapes[s as usize].variants.iter().map(|v| v.test.h.max(v.test.w)).max().unwrap_or(0) as f64).collect();
     let by = |f: &dyn Fn(usize) -> f64| {
@@ -566,14 +717,16 @@ pub fn search(
     let seeds = vec![by(&|i| area[i]), by(&|i| dim[i]), by(&|i| area[i] * dim[i])];
     let pop = ev.capacity().max(seeds.len());
     let elite_n = (pop / 8).clamp(1, 32);
-    let mut popn: Vec<Vec<u32>> = seeds.clone();
+    let free: Vec<u32> = pr.items.iter().map(|&k| pr.default_gene[k as usize]).collect();
+    let mut popn: Vec<(Vec<u32>, Vec<u32>)> = seeds.iter().map(|o| (o.clone(), free.clone())).collect();
     while popn.len() < pop {
         let p = seeds[popn.len() % seeds.len()].clone();
-        popn.push(mutate(pr, &p, &mut rng));
+        popn.push((mutate(pr, &p, &mut rng), free.clone()));
     }
     let t0 = Instant::now();
     let mut best: Option<Best> = None;
-    let mut elite: Vec<(Score, Vec<u32>)> = vec![];
+    // (score, perm, genes, keys)
+    let mut elite: Vec<(Score, Vec<u32>, Vec<u32>, Vec<u32>)> = vec![];
     let mut evaluated = 0u64;
     let mut gen = 0u64;
     // generation size adapts so a generation takes about `target` seconds: big jobs still iterate often
@@ -582,18 +735,19 @@ pub fn search(
     let mut gen_size: usize;
     loop {
         let tg = Instant::now();
-        let shapes: Vec<Vec<u32>> = popn.iter().map(|o| o.iter().map(|&i| pr.items[i as usize]).collect()).collect();
-        let keys = ev.eval(&shapes);
+        let orders: Vec<Vec<u32>> = popn.iter().map(|(o, g)| entries(pr, o, g)).collect();
+        let keys = ev.eval(&orders);
         evaluated += popn.len() as u64;
         let mut improved = false;
-        for (k, (o, ks)) in popn.iter().zip(&keys).enumerate() {
-            let sc = pr.score(&shapes[k], ks);
+        for ((o, g), ks) in popn.iter().zip(&keys) {
+            let shapes: Vec<u32> = o.iter().map(|&i| pr.items[i as usize]).collect();
+            let sc = pr.score(&shapes, ks);
             if best.as_ref().is_none_or(|b| sc < b.score) {
                 improved = true;
-                best = Some(Best { perm: o.clone(), keys: ks.clone(), score: sc, evaluated: 0 });
+                best = Some(Best { perm: o.clone(), genes: g.clone(), keys: ks.clone(), score: sc, evaluated: 0 });
             }
-            if !elite.iter().any(|(_, e)| e == o) {
-                elite.push((sc, o.clone()));
+            if !elite.iter().any(|e| &e.1 == o && &e.2 == g) {
+                elite.push((sc, o.clone(), g.clone(), ks.clone()));
             }
         }
         elite.sort_by(|a, b| a.0.cmp(&b.0));
@@ -607,14 +761,27 @@ pub fn search(
         gen += 1;
         // nothing placed by any order means no part fits on an empty sheet: no order can do better
         let none_fit = best.as_ref().is_some_and(|b| b.score.1 == 0);
-        if t0.elapsed().as_secs_f64() >= budget || n < 2 || none_fit || stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let fixed = n < 2 && !pool;
+        if t0.elapsed().as_secs_f64() >= budget || fixed || none_fit || stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
         popn = (0..gen_size)
             .map(|_| {
                 let r = rng.unit();
-                let p = &elite[((r * r) * elite.len() as f64) as usize].1; // rank-biased parent
-                mutate(pr, p, &mut rng)
+                let (_, p, g, ks) = &elite[((r * r) * elite.len() as f64) as usize]; // rank-biased parent
+                if !pool {
+                    return (mutate(pr, p, &mut rng), g.clone());
+                }
+                // reorder, re-angle, or both
+                let u = rng.unit();
+                let o = if u < 0.7 { mutate(pr, p, &mut rng) } else { p.clone() };
+                let mut g = g.clone();
+                if u >= 0.4 {
+                    for _ in 0..1 + rng.below(2) {
+                        mutate_gene(pr, &gi, p, ks, &mut g, &mut rng);
+                    }
+                }
+                (o, g)
             })
             .collect();
     }

@@ -48,7 +48,10 @@ pub struct Node {
 
 pub struct Tree {
     pub nodes: Vec<Node>,
-    pub root: u32,
+    /// the tree over the base rotations (None if there are none); other slots are lone leaves
+    pub root: Option<u32>,
+    /// per variant slot: its leaf node
+    pub leaf: Vec<u32>,
     /// per variant slot: pivot column and anchor row in its test mask, test mask height and width
     pub pivot: Vec<u32>,
     pub arow: Vec<u32>,
@@ -70,13 +73,13 @@ pub fn anchor(pr: &Problem, v: &nest::Variant, a: Anchor) -> (u32, u32) {
 impl Tree {
     /// The tree of one shape's variants (those the problem kept); empty if the shape fits nowhere.
     pub fn new(pr: &Problem, shape: u32, a: Anchor) -> Tree {
-        let n = pr.stab[shape as usize * 2 + 1];
+        let (n, nb) = pr.counts(shape);
         let s = &pr.shapes[shape as usize];
         let vs: Vec<&nest::Variant> = s.variants.iter().take(n as usize).collect();
         let (pivot, arow): (Vec<u32>, Vec<u32>) = vs.iter().map(|v| anchor(pr, v, a)).unzip();
         let h: Vec<u32> = vs.iter().map(|v| v.test.h as u32).collect();
         let w: Vec<u32> = vs.iter().map(|v| v.test.w as u32).collect();
-        let mut t = Tree { nodes: vec![], root: 0, pivot, arow, h, w };
+        let mut t = Tree { nodes: vec![], root: None, leaf: vec![0; n as usize], pivot, arow, h, w };
         if n == 0 {
             return t;
         }
@@ -86,7 +89,12 @@ impl Tree {
         let omin = (0..n as usize).map(|l| -(t.arow[l] as i32)).min().unwrap();
         let omax = (0..n as usize).map(|l| t.h[l] as i32 - t.arow[l] as i32).max().unwrap();
         let frame = Frame { fw: fw as usize, fh: (omax - omin) as usize, pmax, omin };
-        t.root = t.build(&frame, &vs, 0, n).0;
+        if nb > 0 {
+            t.root = Some(t.build(&frame, &vs, 0, nb).0);
+        }
+        for l in nb..n {
+            t.build(&frame, &vs, l, l + 1);
+        }
         t
     }
 
@@ -133,6 +141,9 @@ impl Tree {
         // test the widest rows first: they rule out the most columns
         rows.sort_by_key(|r| std::cmp::Reverse(r.runs.iter().map(|x| x.1).sum::<u32>()));
         let maxpivot = (lo..hi).map(|l| self.pivot[l as usize]).max().unwrap();
+        if kids.is_none() {
+            self.leaf[lo as usize] = self.nodes.len() as u32;
+        }
         self.nodes.push(Node { lo, hi, kids, rows, maxpivot });
         ((self.nodes.len() - 1) as u32, grid)
     }
@@ -308,19 +319,26 @@ pub fn eval_tree(pr: &Problem, trees: &[Tree], order: &[u32], smax: u32) -> (Vec
     let mut nsheets = 0u32;
     let mut keys = Vec::with_capacity(order.len());
     let mut sc = Scratch { cand: vec![vec![(0, w as i32 - 1)]], tmp: vec![], hint: vec![], tests: 0 };
-    for &shape in order {
+    for &entry in order {
+        let (shape, slots) = pr.slots(entry);
         let t = &trees[shape as usize];
         let mut key = NONE;
-        if !t.nodes.is_empty() {
+        // the whole base tree, or the lone leaf of a fixed rotation
+        let start = match entry >> nest::GENE_SHIFT {
+            0 => t.root,
+            _ if slots.is_empty() => None,
+            _ => Some(t.leaf[slots.start as usize]),
+        };
+        if let Some(start) = start {
             sc.hint.clear();
             sc.hint.resize(t.nodes.len(), 0);
-            let ylo = *t.arow.iter().min().unwrap() as i32;
-            let yhi = (0..t.h.len()).map(|l| h as i32 - t.h[l] as i32 + t.arow[l] as i32).max().unwrap();
+            let ylo = slots.clone().map(|l| t.arow[l as usize] as i32).min().unwrap();
+            let yhi = slots.clone().map(|l| h as i32 - t.h[l as usize] as i32 + t.arow[l as usize] as i32).max().unwrap();
             'sheets: for sheet in 0..(nsheets + 1).min(smax) as usize {
                 for y in ylo..=yhi {
                     let cx = Ctx { pr, runs: &runs, loss: &loss, sheet_row: sheet * h, y };
                     let mut best = None;
-                    cx.visit(t, t.root, 0, &mut sc, &mut best);
+                    cx.visit(t, start, 0, &mut sc, &mut best);
                     if let Some((x, v)) = best {
                         let ry = (y - t.arow[v as usize] as i32) as usize;
                         key = (((sheet * h + ry + t.h[v as usize] as usize) as u64 * w as u64 + x as u64) * vmax + v as u64) as u32;
@@ -380,12 +398,13 @@ pub fn eval_reference(pr: &Problem, order: &[u32], smax: u32, a: Anchor) -> Vec<
     let (mut occ, mut loss) = nest::fresh(pr, smax);
     let mut nsheets = 0u32;
     let mut keys = vec![];
-    for &shape in order {
+    for &entry in order {
+        let (shape, slots) = pr.slots(entry);
         let s = &pr.shapes[shape as usize];
-        let vc = pr.stab[shape as usize * 2 + 1] as usize;
         let mut best: Option<(usize, i32, usize, usize)> = None; // (sheet, anchor row, x, variant)
         for sheet in 0..(nsheets + 1).min(smax) as usize {
-            for (vs, v) in s.variants.iter().take(vc).enumerate() {
+            for vs in slots.clone().map(|v| v as usize) {
+                let v = &s.variants[vs];
                 let (_, ar) = anchor(pr, v, a);
                 let m = &v.test;
                 for ry in 0..=h.saturating_sub(m.h) {

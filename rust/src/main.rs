@@ -52,6 +52,9 @@ struct Args {
     /// Explicit comma-separated rotation angles in degrees (overrides --rotations)
     #[arg(long)]
     angles: Option<String>,
+    /// Also let the search give individual parts any of N evenly spaced angles (e.g. 72 = 5° steps; 0 = off)
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    part_angles: u32,
     /// Search time budget in seconds
     #[arg(long, default_value_t = 10.0)]
     time: f64,
@@ -104,6 +107,23 @@ struct Args {
     verify_tree: Option<usize>,
 }
 
+/// A shuffled order of every item; with a per-part angle pool, about half the items get a random fixed rotation.
+fn random_order(pr: &nest::Problem, rng: &mut nest::Rng) -> Vec<u32> {
+    let mut o: Vec<u32> = pr.items.clone();
+    for i in (1..o.len()).rev() {
+        o.swap(i, rng.below(i + 1));
+    }
+    if pr.has_pool() {
+        for e in o.iter_mut() {
+            let n = pr.counts(*e).0;
+            if n > 0 && rng.unit() < 0.5 {
+                *e |= (rng.below(n as usize) as u32 + 1) << nest::GENE_SHIFT;
+            }
+        }
+    }
+    o
+}
+
 fn main() {
     if let Err(e) = run(Args::parse()) {
         eprintln!("error: {e}");
@@ -143,6 +163,7 @@ fn run(a: Args) -> Result<(), String> {
             Some(s) => s.split(',').map(|v| v.trim().parse::<f64>().map_err(|_| format!("bad angle {v}"))).collect::<Result<_, _>>()?,
             None => job::evenly_spaced(a.rotations),
         },
+        part_angles: a.part_angles,
         holes: a.holes,
         user_unit: a.user_unit,
         population: a.population,
@@ -169,11 +190,7 @@ fn run(a: Args) -> Result<(), String> {
         let mut rng = nest::Rng::new(a.seed + 11);
         let orders: Vec<Vec<u32>> = (0..n)
             .map(|_| {
-                let mut o: Vec<u32> = pr.items.iter().copied().filter(|&k| pr.fits(k)).collect();
-                for i in (1..o.len()).rev() {
-                    o.swap(i, rng.below(i + 1));
-                }
-                o
+                random_order(&pr, &mut rng)
             })
             .collect();
         let tb = Instant::now();
@@ -218,11 +235,7 @@ fn run(a: Args) -> Result<(), String> {
         let mut rng = nest::Rng::new(a.seed + 7);
         let orders: Vec<Vec<u32>> = (0..ev.capacity().min(64))
             .map(|_| {
-                let mut o: Vec<u32> = pr.items.clone();
-                for i in (1..o.len()).rev() {
-                    o.swap(i, rng.below(i + 1));
-                }
-                o
+                random_order(&pr, &mut rng)
             })
             .collect();
         let g = ev.eval(&orders);

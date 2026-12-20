@@ -32,6 +32,8 @@ pub struct Settings {
     pub res: f64,
     pub tolerance: f64,
     pub angles: Vec<f64>,
+    /// further rotations (N evenly spaced, 0 = none) the search may assign to individual parts
+    pub part_angles: u32,
     pub holes: bool,
     pub user_unit: Option<f64>,
     pub population: usize,
@@ -54,6 +56,7 @@ impl Default for Settings {
             res: 0.5,
             tolerance: 0.25,
             angles: vec![0.0, 90.0, 180.0, 270.0],
+            part_angles: 0,
             holes: false,
             user_unit: None,
             population: 512,
@@ -109,7 +112,8 @@ pub fn prepare(specs: &[(String, usize)], s: &Settings, warn: &(dyn Fn(String) +
                 warn(format!("{path}: ignoring <{}> for nesting (still exported)", part.skipped.iter().cloned().collect::<Vec<_>>().join(">, <")));
             }
             let label = std::path::Path::new(path).file_name().unwrap().to_string_lossy().to_string();
-            Ok(nest::build_shape(part, &s.angles, s.res, s.tolerance, s.spacing, s.holes, label))
+            let pool = if s.part_angles > 0 { evenly_spaced(s.part_angles) } else { vec![] };
+            Ok(nest::build_shape(part, &s.angles, &pool, s.res, s.tolerance, s.spacing, s.holes, label))
         })
         .collect::<Result<_, String>>()?;
     let items: Vec<u32> = specs.iter().enumerate().flat_map(|(i, (_, n))| std::iter::repeat_n(i as u32, *n)).collect();
@@ -139,7 +143,8 @@ pub fn prepare(specs: &[(String, usize)], s: &Settings, warn: &(dyn Fn(String) +
     let mut greedy: Vec<u32> = (0..pr.items.len() as u32).collect();
     greedy.sort_by(|&x, &y| pr.shapes[pr.items[y as usize] as usize].area.partial_cmp(&pr.shapes[pr.items[x as usize] as usize].area).unwrap());
     let gshapes: Vec<u32> = greedy.iter().map(|&i| pr.items[i as usize]).collect();
-    let gkeys = nest::eval_one(&pr, &gshapes, (pr.items.len() as u32).min(kcap));
+    let gentries: Vec<u32> = gshapes.iter().map(|&k| k | pr.default_gene[k as usize] << nest::GENE_SHIFT).collect();
+    let gkeys = nest::eval_one(&pr, &gentries, (pr.items.len() as u32).min(kcap));
     if gkeys.iter().zip(&gshapes).any(|(&k, s)| k == NONE && !misfits.contains(s)) {
         return Err("parts need more sheets than 32-bit keys allow; raise the resolution (res)".into());
     }
