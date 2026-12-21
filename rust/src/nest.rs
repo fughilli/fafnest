@@ -6,8 +6,12 @@
 //! candidate with the smallest key wins, where
 //!     key = ((global_row + h) * W + x) * VMAX + variant
 //! i.e. first-fit over sheets, then lowest reach (row + height), then leftmost, then first variant.
+//! Every sheet starts from the stock's blocked cells (outside a polygon sheet, exclusions, margins), so the same
+//! rule fills irregular sheets from their lowest free row up. A part with no free position on any sheet the order
+//! may use is skipped (key NONE) and counted as unplaced.
 
 use crate::geom::{self, Grid};
+use crate::stock::Stock;
 use crate::svg::{self, Part, M3, P};
 use rayon::prelude::*;
 use std::time::Instant;
@@ -102,9 +106,15 @@ pub fn build_shape(part: Part, angles: &[f64], res: f64, tol: f64, spacing: f64,
 pub struct Problem {
     pub shapes: Vec<Shape>,
     pub items: Vec<u32>,
+    /// extent of the sheet document (mm)
     pub sheet: (f64, f64),
+    pub stock: Stock,
+    /// usable stock area (mm^2)
+    pub area: f64,
     pub margin: f64,
     pub res: f64,
+    /// mm position of grid cell (0, 0)'s corner on the sheet
+    pub origin: P,
     pub w: u32,
     pub h: u32,
     pub ww: u32,
@@ -118,21 +128,22 @@ pub struct Problem {
     pub stab: Vec<u32>,
     pub max_stamp_words: u32,
     pub max_stamp_rows: u32,
+    /// some cells are blocked before any part goes down; then `masks` holds one sheet's packed occupancy (h rows
+    /// of ww words) at base_off and its per-row loss (w - longest free run) at base_off + h * ww
+    pub irregular: bool,
+    pub base_off: u32,
 }
 
 impl Problem {
-    pub fn new(mut shapes: Vec<Shape>, items: Vec<u32>, sw: f64, sh: f64, margin: f64, res: f64) -> Result<Problem, String> {
-        let w = ((sw - 2.0 * margin) / res).floor();
-        let h = ((sh - 2.0 * margin) / res).floor();
-        if w < 1.0 || h < 1.0 {
+    /// Shapes whose masks exceed the grid at every rotation keep no variants: their copies are never placed.
+    pub fn new(mut shapes: Vec<Shape>, items: Vec<u32>, stock: Stock, margin: f64, res: f64) -> Result<Problem, String> {
+        let (origin, w, h) = stock.frame(margin, res);
+        if w < 1 || h < 1 {
             return Err("sheet is smaller than its margins".into());
         }
         let (w, h) = (w as u32, h as u32);
         for s in shapes.iter_mut() {
             s.variants.retain(|v| v.test.h as u32 <= h && v.test.w as u32 <= w);
-            if s.variants.is_empty() {
-                return Err(format!("{} does not fit on the sheet at any allowed rotation", s.label));
-            }
         }
         let (mut masks, mut vtab, mut stab, mut msw, mut msr) = (vec![], vec![], vec![], 0u32, 0u32);
         for s in &shapes {
@@ -155,16 +166,70 @@ impl Problem {
                 msr = msr.max(v.stamp.h as u32);
             }
         }
+        let ww = w.div_ceil(32) + 1;
+        let blocked = stock.blocked(origin, w as usize, h as usize, margin, res);
+        let irregular = blocked.d.contains(&true);
+        let base_off = masks.len() as u32;
+        if irregular {
+            let (bw, packed) = blocked.packed();
+            for r in 0..h as usize {
+                masks.extend(&packed[r * bw..(r + 1) * bw]);
+                masks.extend(std::iter::repeat_n(0, ww as usize - bw));
+            }
+            for r in 0..h as usize {
+                masks.push(w - row_maxrun(&masks, base_off as usize + r * ww as usize, w as usize));
+            }
+        }
         if masks.is_empty() {
             masks.push(0);
         }
-        let vmax = shapes.iter().map(|s| s.variants.len() as u32).max().unwrap();
-        Ok(Problem { shapes, items, sheet: (sw, sh), margin, res, w, h, ww: w.div_ceil(32) + 1, vmax, masks, vtab, stab, max_stamp_words: msw, max_stamp_rows: msr })
+        let vmax = shapes.iter().map(|s| s.variants.len() as u32).max().unwrap_or(0).max(1);
+        let (sheet, area) = (stock.size, stock.area());
+        let mut pr = Problem {
+            shapes,
+            items,
+            sheet,
+            stock,
+            area,
+            margin,
+            res,
+            origin,
+            w,
+            h,
+            ww,
+            vmax,
+            masks,
+            vtab,
+            stab,
+            max_stamp_words: msw,
+            max_stamp_rows: msr,
+            irregular,
+            base_off,
+        };
+        // a shape with no free position on an empty sheet never will have one: give it no variants in the tables,
+        // so neither evaluator searches for it again
+        for k in 0..pr.shapes.len() {
+            if eval_one(&pr, &[k as u32], 1)[0] == NONE {
+                pr.stab[k * 2 + 1] = 0;
+            }
+        }
+        Ok(pr)
+    }
+
+    /// One empty sheet's occupancy (h rows of ww words) and per-row loss; None for a plain rectangle.
+    pub fn base(&self) -> Option<(&[u32], &[u32])> {
+        let (o, n) = (self.base_off as usize, (self.h * self.ww) as usize);
+        self.irregular.then(|| (&self.masks[o..o + n], &self.masks[o + n..o + n + self.h as usize]))
+    }
+
+    /// Whether a shape fits on an empty sheet at all.
+    pub fn fits(&self, shape: u32) -> bool {
+        self.stab[shape as usize * 2 + 1] > 0
     }
 
     /// Largest sheet count whose keys fit in u32.
     pub fn max_sheets_for_keys(&self) -> u32 {
-        let hmax = (0..self.vtab.len() / 12).map(|v| self.vtab[v * 12 + 1]).max().unwrap() as u64;
+        let hmax = (0..self.vtab.len() / 12).map(|v| self.vtab[v * 12 + 1]).max().unwrap_or(0) as u64;
         let lim = (u32::MAX as u64 - 1) / self.vmax as u64 / (self.w as u64 + 1);
         (lim.saturating_sub(hmax) / self.h as u64) as u32
     }
@@ -183,13 +248,15 @@ impl Problem {
         (yg / self.h, yg % self.h, x, vs)
     }
 
-    /// (sheets used, reach on the last sheet, total reach) from one member's keys; MAX if it failed.
-    pub fn score(&self, shapes: &[u32], keys: &[u32]) -> (u64, u64, u64) {
-        if keys.contains(&NONE) {
-            return (u64::MAX, u64::MAX, u64::MAX);
-        }
+    /// (unplaced area in cells + copies, sheets used, reach on the last sheet, total reach) from one member's keys.
+    pub fn score(&self, shapes: &[u32], keys: &[u32]) -> Score {
+        let mut unplaced = 0u64;
         let mut ext: Vec<u64> = vec![];
         for (&s, &k) in shapes.iter().zip(keys) {
+            if k == NONE {
+                unplaced += (self.shapes[s as usize].area / (self.res * self.res)).round() as u64 + 1;
+                continue;
+            }
             let (sheet, ry, _, vs) = self.decode(s, k);
             if ext.len() <= sheet as usize {
                 ext.resize(sheet as usize + 1, 0);
@@ -197,13 +264,13 @@ impl Problem {
             let reach = (ry + self.vt(s, vs)[1]) as u64;
             ext[sheet as usize] = ext[sheet as usize].max(reach);
         }
-        (ext.len() as u64, *ext.last().unwrap(), ext.iter().sum())
+        (unplaced, ext.len() as u64, ext.last().copied().unwrap_or(0), ext.iter().sum())
     }
 
     pub fn matrix(&self, shape: u32, key: u32) -> (u32, M3, f64) {
         let (sheet, ry, x, vs) = self.decode(shape, key);
         let v = &self.shapes[shape as usize].variants[vs as usize];
-        let t = [self.margin + x as f64 * self.res - v.origin[0], self.margin + ry as f64 * self.res - v.origin[1]];
+        let t = [self.origin[0] + x as f64 * self.res - v.origin[0], self.origin[1] + ry as f64 * self.res - v.origin[1]];
         (sheet, svg::mul(&svg::translate3(t[0], t[1]), &svg::rot3(v.angle)), v.angle)
     }
 }
@@ -211,17 +278,19 @@ impl Problem {
 // ------------------------------------------------------------------ CPU evaluator (reference + fallback)
 
 #[inline]
-fn row_hits(occ: &[u32], orow: usize, masks: &[u32], mrow: usize, mw: usize, s: u32) -> bool {
+/// The first cell (counted from word orow) where the shifted mask row meets an occupied cell, if any.
+fn row_hits(occ: &[u32], orow: usize, masks: &[u32], mrow: usize, mw: usize, s: u32) -> Option<usize> {
     let mut prev = 0u32;
     for k in 0..=mw {
         let mk = if k < mw { masks[mrow + k] } else { 0 };
         let sh = if s != 0 { (mk << s) | (prev >> (32 - s)) } else { mk };
         prev = mk;
-        if sh & occ[orow + k] != 0 {
-            return true;
+        let hit = sh & occ[orow + k];
+        if hit != 0 {
+            return Some(k * 32 + hit.trailing_zeros() as usize);
         }
     }
-    false
+    None
 }
 
 /// First free cell at or after p in an occupancy row (row_len words); >= 32*row_len if none.
@@ -248,16 +317,19 @@ fn occupied(occ: &[u32], row: usize, p: usize) -> bool {
 }
 
 /// None if mask row j at x is collision-free; otherwise the next x worth testing: if the row's leftmost or
-/// rightmost pixel sits on an occupied run, every x until that run ends collides too.
+/// rightmost pixel sits on an occupied run, every x until that run ends collides too, and if the row is solid
+/// (no gaps between those pixels), so does every x until the first occupied run it meets ends (interior
+/// obstacles: a bore, an exclusion, a placed part).
 #[inline]
 fn row_check(pr: &Problem, occ: &[u32], row: usize, t: &[u32], j: usize, x: usize) -> Option<usize> {
     let (toff, mw, lroff, vh) = (t[0] as usize, t[3] as usize, t[9] as usize, t[1] as usize);
-    if !row_hits(occ, row + (x >> 5), &pr.masks, toff + j * mw, mw, (x & 31) as u32) {
-        return None;
-    }
+    let c = (x & !31) + row_hits(occ, row + (x >> 5), &pr.masks, toff + j * mw, mw, (x & 31) as u32)?;
     let ww = pr.ww as usize;
     let (l, r) = (pr.masks[lroff + j] as usize, pr.masks[lroff + vh + j] as usize);
     let mut nx = x + 1;
+    if pr.masks[lroff + 2 * vh + j] as usize == r - l + 1 {
+        nx = nx.max(next_free(occ, row, ww, c) - l);
+    }
     if occupied(occ, row, x + l) {
         nx = nx.max(next_free(occ, row, ww, x + l) - l);
     }
@@ -269,8 +341,10 @@ fn row_check(pr: &Problem, occ: &[u32], row: usize, t: &[u32], j: usize, x: usiz
 
 pub fn eval_one(pr: &Problem, order: &[u32], smax: u32) -> Vec<u32> {
     let (w, h, ww, vmax) = (pr.w as usize, pr.h as usize, pr.ww as usize, pr.vmax);
-    let mut occ = vec![0u32; smax as usize * h * ww];
-    let mut loss = vec![0u32; smax as usize * h]; // w - longest free run, per sheet row
+    let (mut occ, mut loss) = match pr.base() {
+        Some((bo, bl)) => (bo.repeat(smax as usize), bl.repeat(smax as usize)),
+        None => (vec![0u32; smax as usize * h * ww], vec![0u32; smax as usize * h]), // loss: w - longest free run, per sheet row
+    };
     let mut nsheets = 0u32;
     let mut keys = Vec::with_capacity(order.len());
     for &shape in order {
@@ -328,8 +402,7 @@ pub fn eval_one(pr: &Problem, order: &[u32], smax: u32) -> Vec<u32> {
         }
         keys.push(best);
         if best == NONE {
-            keys.resize(order.len(), NONE);
-            break;
+            continue;
         }
         // stamp
         let (sheet, ry, x, vs) = pr.decode(shape, best);
@@ -428,11 +501,14 @@ fn mutate(pr: &Problem, parent: &[u32], rng: &mut Rng) -> Vec<u32> {
     o
 }
 
+/// (unplaced area in cells + copies, sheets used, reach on the last sheet, total reach): smaller is better.
+pub type Score = (u64, u64, u64, u64);
+
 #[derive(Clone)]
 pub struct Best {
     pub perm: Vec<u32>,
     pub keys: Vec<u32>,
-    pub score: (u64, u64, u64),
+    pub score: Score,
     pub evaluated: u64,
 }
 
@@ -458,7 +534,7 @@ pub fn search(
     let n = pr.items.len();
     let mut rng = Rng::new(seed);
     let area: Vec<f64> = pr.items.iter().map(|&s| pr.shapes[s as usize].area).collect();
-    let dim: Vec<f64> = pr.items.iter().map(|&s| pr.shapes[s as usize].variants.iter().map(|v| v.test.h.max(v.test.w)).max().unwrap() as f64).collect();
+    let dim: Vec<f64> = pr.items.iter().map(|&s| pr.shapes[s as usize].variants.iter().map(|v| v.test.h.max(v.test.w)).max().unwrap_or(0) as f64).collect();
     let by = |f: &dyn Fn(usize) -> f64| {
         let mut o: Vec<u32> = (0..n as u32).collect();
         o.sort_by(|&a, &b| f(b as usize).partial_cmp(&f(a as usize)).unwrap());
@@ -474,7 +550,7 @@ pub fn search(
     }
     let t0 = Instant::now();
     let mut best: Option<Best> = None;
-    let mut elite: Vec<((u64, u64, u64), Vec<u32>)> = vec![];
+    let mut elite: Vec<(Score, Vec<u32>)> = vec![];
     let mut evaluated = 0u64;
     let mut gen = 0u64;
     // generation size adapts so a generation takes about `target` seconds: big jobs still iterate often
@@ -506,7 +582,9 @@ pub fn search(
             on(&Progress { generation: gen, elapsed: t0.elapsed().as_secs_f64(), evaluated, best: b, improved });
         }
         gen += 1;
-        if t0.elapsed().as_secs_f64() >= budget || n < 2 || stop.load(std::sync::atomic::Ordering::Relaxed) {
+        // nothing placed by any order means no part fits on an empty sheet: no order can do better
+        let none_fit = best.as_ref().is_some_and(|b| b.score.1 == 0);
+        if t0.elapsed().as_secs_f64() >= budget || n < 2 || none_fit || stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
         popn = (0..gen_size)
@@ -522,10 +600,9 @@ pub fn search(
 
 // ------------------------------------------------------------------ check
 
-/// Full-resolution check: max out-of-bounds distance (mm) and overlapping pairs (i, j, mm^2).
+/// Full-resolution check: max out-of-bounds distance (mm: how far a part is inside the margin band, off the
+/// outline or into an exclusion) and overlapping pairs (i, j, mm^2).
 pub fn check(pr: &Problem, placed: &[(u32, u32, M3)], tol: f64, res: f64) -> (f64, Vec<(usize, usize, f64)>) {
-    let (sw, sh) = pr.sheet;
-    let m = pr.margin;
     let geo: Vec<(u32, Vec<(Vec<P>, bool)>, P, P)> = placed
         .par_iter()
         .map(|(shape, sheet, mat)| {
@@ -545,7 +622,7 @@ pub fn check(pr: &Problem, placed: &[(u32, u32, M3)], tol: f64, res: f64) -> (f6
             (*sheet, polys, lo, hi)
         })
         .collect();
-    let oob = geo.iter().map(|(_, _, lo, hi)| (m - lo[0]).max(m - lo[1]).max(hi[0] - (sw - m)).max(hi[1] - (sh - m))).fold(0.0, f64::max);
+    let oob = geo.par_iter().map(|(_, polys, _, _)| pr.stock.violation(polys, pr.margin)).reduce(|| 0.0, f64::max);
     let pairs: Vec<(usize, usize)> = (0..geo.len()).flat_map(|a| (a + 1..geo.len()).map(move |b| (a, b))).collect();
     let bad = pairs
         .par_iter()

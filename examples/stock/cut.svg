@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300mm" height="200mm" viewBox="0 0 300 200">
+  <!-- regions of a 300 x 200 mm sheet an earlier job already cut -->
+  <rect x="0" y="0" width="130" height="90" fill="none" stroke="black"/>
+  <circle cx="220" cy="140" r="35" fill="none" stroke="black"/>
+</svg>

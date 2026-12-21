@@ -1,7 +1,9 @@
+import json
 import math
 import os
 import subprocess
 import sys
+import time
 
 import numpy as np
 import pytest
@@ -96,7 +98,7 @@ def test_rectangles_pack_and_check(tmp_path):
     shp = nest.build_shape(svg.Part(p), [0, 90], 0.5, 0.1, 1.0)
     n = nest.Nester([shp], [0] * 8, 100, 100, 2, 0.5)
     r = n.search(0.5, log=lambda *a: None)
-    assert r.score[0] == 1
+    assert r.score[:2] == (0, 1)                                 # all placed, on one sheet
     oob, bad = nest.check(n, r)
     assert oob <= 1e-6 and not bad
     # 1 mm spacing honoured between full-resolution outlines
@@ -137,3 +139,100 @@ def test_cli_examples(tmp_path):
                          env=dict(os.environ, PYTHONPATH=ROOT))
     assert rc == 0
     assert (tmp_path / "sheet-1.svg").exists() and (tmp_path / "placements.json").exists()
+
+
+# ---------------------------------------------------------------- stock of any shape
+
+from fafnest.stock import Stock  # noqa: E402
+
+STOCK = os.path.join(ROOT, "examples", "stock")
+PARTS = os.path.join(ROOT, "examples", "parts")
+
+
+def _nest(specs, budget=0.3, **kw):
+    shapes, items = [], []
+    for path, n in specs:
+        shapes.append(nest.build_shape(svg.Part(path), [0, 90, 180, 270], 1.0, 0.25, 1.0, label=os.path.basename(path)))
+        items += [len(shapes) - 1] * n
+    n = nest.Nester(shapes, items, res=1.0, **kw)
+    return n, n.search(budget, log=lambda *a: None)
+
+
+def test_blocked_is_conservative():
+    t = np.linspace(0, 2 * np.pi, 65)[:-1]
+    disc = lambda c, r: np.c_[c[0] + r * np.cos(t), c[1] + r * np.sin(t)]
+    st = Stock((100, 100), disc((50, 50), 45), exclusions=[(disc((40, 55), 8), True)])
+    margin, res = 2.0, 0.7
+    o, W, H = st.frame(margin, res)
+    g = st.blocked(o, W, H, margin, res)
+    for y, x in zip(*np.nonzero(~g)):
+        x0, y0 = o + (x * res, y * res)
+        cell = np.array([[x0, y0], [x0 + res, y0], [x0 + res, y0 + res], [x0, y0 + res], [x0, y0]])
+        assert st.violation([(cell, True)], margin) <= 1e-9
+    want = np.pi * ((45 - margin) ** 2 - (8 + margin) ** 2)
+    assert 0.9 * want < (~g).sum() * res * res < want
+
+
+def test_l_shaped_sheet(tmp_path):
+    plate = write(tmp_path, "plate.svg", '<rect x="0" y="0" width="250" height="200"/>', 250, 200)  # fits the bbox only
+    n, r = _nest([(os.path.join(PARTS, "tab.svg"), 8), (plate, 1)], stock=Stock.from_svg(os.path.join(STOCK, "l-sheet.svg")))
+    assert n.fits == [True, False]
+    assert len(r.placements) == 8 and len(r.unplaced) == 1 and r.score[1] == 1
+    oob, bad = nest.check(n, r)
+    assert oob <= 0.01 and not bad
+
+
+def test_disc_sheet_with_a_bore():
+    st = Stock.from_svg(os.path.join(STOCK, "disc.svg"))
+    assert len(st.exclusions) == 1 and st.size == (300, 300)
+    n, r = _nest([(os.path.join(PARTS, "tab.svg"), 40)], stock=st, max_sheets=1)
+    assert len(r.placements) >= 15 and r.unplaced and len(r.placements) + len(r.unplaced) == 40
+    assert all(pl.sheet == 0 for pl in r.placements)
+    oob, bad = nest.check(n, r)
+    assert oob <= 0.01 and not bad
+    assert abs(n.area - np.pi * (150 ** 2 - 30 ** 2)) < 0.01 * n.area
+
+
+def test_rectangle_with_an_already_cut_region():
+    st = Stock.rectangle(300, 200)
+    st.exclude_svg(os.path.join(STOCK, "cut.svg"))
+    n, r = _nest([(os.path.join(PARTS, "gear.svg"), 2), (os.path.join(PARTS, "tab.svg"), 6)], stock=st)
+    assert not r.unplaced
+    oob, bad = nest.check(n, r)
+    assert oob <= 0.01 and not bad
+    # a tab dropped into the cut corner fails the check
+    pl = next(p for p in r.placements if n.items[p.item] == 1)
+    pl.sheet, pl.x, pl.y = 0, 0, 0
+    assert nest.check(n, r)[0] > 0.01
+
+
+def test_nothing_fits(tmp_path):
+    t0 = time.time()
+    n, r = _nest([(os.path.join(PARTS, "bracket.svg"), 2)], budget=5, sheet_w=100, sheet_h=60)
+    assert time.time() - t0 < 2 and not r.placements and len(r.unplaced) == 2 and r.score[1] == 0
+    rc = subprocess.call([sys.executable, "-m", "fafnest", os.path.join(PARTS, "bracket.svg"), "--sheet", "100x60",
+                          "--time", "1", "-o", str(tmp_path)], env=dict(os.environ, PYTHONPATH=ROOT))
+    assert rc == 1
+    assert json.load(open(tmp_path / "placements.json"))["unplaced"] == ["bracket.svg #1"]
+
+
+def test_cli_sheet_svg(tmp_path):
+    rc = subprocess.call([sys.executable, "-m", "fafnest", os.path.join(PARTS, "tab.svg:30"), "--sheet-svg",
+                          os.path.join(STOCK, "disc.svg"), "--sheets", "1", "--outline", "--time", "1", "-o", str(tmp_path)],
+                         env=dict(os.environ, PYTHONPATH=ROOT))
+    assert rc == 0
+    out = json.load(open(tmp_path / "placements.json"))
+    assert len(out["stock"]["exclude_mm"]) == 1 and out["unplaced"] and len(out["placements"]) + len(out["unplaced"]) == 30
+    assert "sheet-exclusion1" in (tmp_path / "sheet-1.svg").read_text()
+
+
+def test_json_sheet_spec_round_trip(tmp_path):
+    st = Stock.from_json(os.path.join(STOCK, "offcut.json"))
+    assert len(st.outline) == 5 and [c for _, c in st.exclusions] == [True, False] and st.size == (420, 300)
+    out = subprocess.run([sys.executable, "-m", "fafnest", os.path.join(PARTS, "tab.svg:12"), "--sheet-json",
+                          os.path.join(STOCK, "offcut.json"), "--time", "1", "--json", "-o", str(tmp_path)],
+                         env=dict(os.environ, PYTHONPATH=ROOT), capture_output=True, text=True, check=True).stdout
+    d = json.loads(out)
+    assert len(d["placements"]) == 12 and not d["unplaced"]
+    again = Stock.from_json(str(tmp_path / "placements.json"))
+    assert again.size == st.size and len(again.outline) == 5 and [c for _, c in again.exclusions] == [True, False]

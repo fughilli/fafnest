@@ -23,6 +23,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxkbcommon-dev
       - run: cargo build --release --locked
       - run: cargo test --release --locked
+      - name: CPU-only build (no wgpu)
+        run: cargo check --locked --no-default-features
       - name: nest the lamp example on the CPU
         shell: bash
         run: ./target/release/fafnest ../examples/lamp/*.svg --sheet 203.2x762 --spacing 0 --time 3 --cpu -o out
+      - name: nest onto a disc blank with an exclusion on the CPU
+        shell: bash
+        run: ./target/release/fafnest ../examples/parts/tab.svg:30 ../examples/parts/star.svg:3 --sheet-svg ../examples/stock/disc.svg --exclude ../examples/stock/cut.svg --sheets 1 --time 2 --cpu -o out-stock

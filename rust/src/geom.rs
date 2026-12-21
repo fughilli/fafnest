@@ -214,9 +214,58 @@ pub fn rasterize(polylines: &[(Vec<P>, bool)], origin: P, res: f64, evenodd: boo
     m
 }
 
+/// Signed shoelace area of a ring (closing edge implied).
+pub fn ring_area(p: &[P]) -> f64 {
+    (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum::<f64>()
+        / 2.0
+}
+
+/// Even-odd point-in-polygon test of one ring (closing edge implied).
+pub fn inside(ring: &[P], q: P) -> bool {
+    let mut odd = false;
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+        if (a[1] > q[1]) != (b[1] > q[1]) && q[0] < a[0] + (q[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
+            odd = !odd;
+        }
+    }
+    odd
+}
+
+fn point_seg(q: P, a: P, b: P) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let l2 = ab[0] * ab[0] + ab[1] * ab[1];
+    let t = if l2 > 1e-24 { (((q[0] - a[0]) * ab[0] + (q[1] - a[1]) * ab[1]) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    (q[0] - a[0] - t * ab[0]).hypot(q[1] - a[1] - t * ab[1])
+}
+
+/// Distance between segments ab and cd (0 if they cross).
+pub fn seg_dist(a: P, b: P, c: P, d: P) -> f64 {
+    let cross = |o: P, p: P, q: P| (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+    let (d1, d2, d3, d4) = (cross(c, d, a), cross(c, d, b), cross(a, b, c), cross(a, b, d));
+    if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
+        return 0.0;
+    }
+    point_seg(a, c, d).min(point_seg(b, c, d)).min(point_seg(c, a, b)).min(point_seg(d, a, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polygon_helpers() {
+        let sq: Vec<P> = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        assert_eq!(ring_area(&sq), 100.0);
+        assert!(inside(&sq, [5.0, 5.0]) && !inside(&sq, [11.0, 5.0]));
+        assert_eq!(seg_dist([0.0, 0.0], [10.0, 10.0], [0.0, 10.0], [10.0, 0.0]), 0.0);
+        assert!((seg_dist([0.0, 0.0], [10.0, 0.0], [3.0, 2.0], [7.0, 5.0]) - 2.0).abs() < 1e-12);
+    }
 
     #[test]
     fn dilate_matches_brute_force() {

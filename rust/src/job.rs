@@ -1,7 +1,8 @@
 //! The pipeline shared by the CLI and the GUI: settings -> shapes -> problem -> evaluator -> search -> export.
 
-use crate::nest::{self, Best, Evaluator, Problem, Shape};
-use crate::{gpu, svg};
+use crate::nest::{self, Best, Evaluator, Problem, Shape, NONE};
+use crate::stock::Stock;
+use crate::svg;
 use rayon::prelude::*;
 use std::fmt::Write as _;
 
@@ -16,7 +17,16 @@ pub enum Mode {
 /// All lengths in millimetres.
 #[derive(Clone, Debug)]
 pub struct Settings {
+    /// rectangular sheet size, unless `sheet_svg` is set
     pub sheet: (f64, f64),
+    /// SVG whose outermost closed path is the sheet outline; its other paths are exclusions
+    pub sheet_svg: Option<String>,
+    /// JSON sheet spec (see `Stock::from_json`), instead of `sheet_svg`
+    pub sheet_json: Option<String>,
+    /// SVGs of further exclusion regions (already cut, clamps, defects), in the sheet's frame
+    pub exclude: Vec<String>,
+    /// at most this many sheets; copies that don't fit are reported as unplaced (None: as many as needed)
+    pub max_sheets: Option<u32>,
     pub margin: f64,
     pub spacing: f64,
     pub res: f64,
@@ -35,6 +45,10 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             sheet: (600.0, 400.0),
+            sheet_svg: None,
+            sheet_json: None,
+            exclude: vec![],
+            max_sheets: None,
             margin: 3.0,
             spacing: 1.0,
             res: 0.5,
@@ -71,7 +85,21 @@ pub fn parse_part(spec: &str) -> Result<(String, usize), String> {
     Err(format!("no such file: {spec}"))
 }
 
-/// Load and rasterise every part; returns the problem and the per-order sheet budget.
+/// The stock from the settings: the sheet SVG or rectangle, plus the exclusion SVGs.
+pub fn stock(s: &Settings) -> Result<Stock, String> {
+    let mut st = match (&s.sheet_svg, &s.sheet_json) {
+        (Some(path), _) => Stock::from_svg(path, s.user_unit)?,
+        (None, Some(path)) => Stock::from_json(path)?,
+        (None, None) => Stock::rect(s.sheet.0, s.sheet.1),
+    };
+    for path in &s.exclude {
+        st.exclude_svg(path, s.user_unit)?;
+    }
+    Ok(st)
+}
+
+/// Load and rasterise every part; returns the problem and the per-order sheet budget. Parts that fit nowhere on
+/// an empty sheet are reported through `warn` and left unplaced.
 pub fn prepare(specs: &[(String, usize)], s: &Settings, warn: &(dyn Fn(String) + Sync)) -> Result<(Problem, u32), String> {
     let shapes: Vec<Shape> = specs
         .par_iter()
@@ -88,20 +116,34 @@ pub fn prepare(specs: &[(String, usize)], s: &Settings, warn: &(dyn Fn(String) +
     if items.is_empty() {
         return Err("nothing to place".into());
     }
-    let pr = Problem::new(shapes, items, s.sheet.0, s.sheet.1, s.margin, s.res)?;
-    // sheet budget per order: what a greedy area-first nest needs, plus one spare
+    let pr = Problem::new(shapes, items, stock(s)?, s.margin, s.res)?;
     let kcap = pr.max_sheets_for_keys();
     if kcap == 0 {
         return Err("sheet grid too large for 32-bit keys; raise the resolution (res)".into());
     }
+    let misfits: Vec<u32> = (0..pr.shapes.len() as u32).filter(|&k| !pr.fits(k)).collect();
+    for &k in &misfits {
+        let n = pr.items.iter().filter(|&&i| i == k).count();
+        warn(format!("{} does not fit on the sheet at any allowed rotation; leaving its {n} cop{} unplaced", pr.shapes[k as usize].label, if n == 1 { "y" } else { "ies" }));
+    }
+    if let Some(m) = s.max_sheets {
+        if m == 0 {
+            return Err("--sheets must be at least 1".into());
+        }
+        if m > kcap {
+            warn(format!("at most {kcap} sheets fit in 32-bit keys at this resolution; using {kcap}"));
+        }
+        return Ok((pr, m.min(kcap)));
+    }
+    // sheet budget per order: what a greedy area-first nest needs, plus one spare
     let mut greedy: Vec<u32> = (0..pr.items.len() as u32).collect();
     greedy.sort_by(|&x, &y| pr.shapes[pr.items[y as usize] as usize].area.partial_cmp(&pr.shapes[pr.items[x as usize] as usize].area).unwrap());
     let gshapes: Vec<u32> = greedy.iter().map(|&i| pr.items[i as usize]).collect();
-    let gscore = pr.score(&gshapes, &nest::eval_one(&pr, &gshapes, (pr.items.len() as u32).min(kcap)));
-    if gscore.0 == u64::MAX {
+    let gkeys = nest::eval_one(&pr, &gshapes, (pr.items.len() as u32).min(kcap));
+    if gkeys.iter().zip(&gshapes).any(|(&k, s)| k == NONE && !misfits.contains(s)) {
         return Err("parts need more sheets than 32-bit keys allow; raise the resolution (res)".into());
     }
-    let smax = (gscore.0 as u32 + 1).min(kcap);
+    let smax = (pr.score(&gshapes, &gkeys).1 as u32 + 1).min(kcap);
     Ok((pr, smax))
 }
 
@@ -110,13 +152,20 @@ pub fn evaluator<'a>(pr: &'a Problem, smax: u32, s: &Settings, warn: &dyn Fn(Str
     if s.mode == Mode::Cpu {
         return cpu();
     }
-    match gpu::Gpu::new(pr, s.population, smax, s.lanes) {
+    #[cfg(feature = "gpu")]
+    match crate::gpu::Gpu::new(pr, s.population, smax, s.lanes) {
         Ok(g) if s.mode == Mode::Gpu => Box::new(g),
-        Ok(g) => Box::new(gpu::Hybrid { gpu: g, pr, smax, frac_gpu: 0.4 }),
+        Ok(g) => Box::new(crate::gpu::Hybrid { gpu: g, pr, smax, frac_gpu: 0.4 }),
         Err(e) => {
             warn(format!("{e}; falling back to the CPU"));
             cpu()
         }
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (smax, s.population, s.lanes);
+        warn("built without the gpu feature; using the CPU".into());
+        cpu()
     }
 }
 
@@ -133,29 +182,47 @@ pub struct Placed {
     pub label: String,
 }
 
-/// Placements of a result, sorted by item (stable labels), each carrying its placement step.
-pub fn placements(pr: &Problem, best: &Best) -> Vec<Placed> {
+/// Every copy of a result, sorted by item (stable labels): (shape, copy number, placement step, key or NONE).
+fn copies(pr: &Problem, best: &Best) -> Vec<(u32, usize, usize, u32)> {
     let mut idx: Vec<usize> = (0..best.perm.len()).collect();
     idx.sort_by_key(|&k| best.perm[k]);
-    let mut copies = vec![0usize; pr.shapes.len()];
+    let mut n = vec![0usize; pr.shapes.len()];
     idx.iter()
         .map(|&k| {
             let shape = pr.items[best.perm[k] as usize];
-            let (sheet, matrix, angle) = pr.matrix(shape, best.keys[k]);
-            copies[shape as usize] += 1;
-            let copy = copies[shape as usize];
-            Placed { shape, copy, sheet, matrix, angle, step: k, label: format!("{} #{}", pr.shapes[shape as usize].label, copy) }
+            n[shape as usize] += 1;
+            (shape, n[shape as usize], k, best.keys[k])
         })
         .collect()
 }
 
-/// Rows of the last sheet used, in mm from the sheet edge, per sheet.
+/// Placements of a result, sorted by item (stable labels), each carrying its placement step.
+pub fn placements(pr: &Problem, best: &Best) -> Vec<Placed> {
+    copies(pr, best)
+        .into_iter()
+        .filter(|c| c.3 != NONE)
+        .map(|(shape, copy, step, key)| {
+            let (sheet, matrix, angle) = pr.matrix(shape, key);
+            Placed { shape, copy, sheet, matrix, angle, step, label: format!("{} #{}", pr.shapes[shape as usize].label, copy) }
+        })
+        .collect()
+}
+
+/// Copies that did not fit, as "label #copy".
+pub fn unplaced(pr: &Problem, best: &Best) -> Vec<String> {
+    copies(pr, best).into_iter().filter(|c| c.3 == NONE).map(|(shape, copy, _, _)| format!("{} #{}", pr.shapes[shape as usize].label, copy)).collect()
+}
+
+/// How far down each sheet the parts reach: the y (mm, sheet frame) of the lowest part bottom, per sheet.
 pub fn sheet_reach(pr: &Problem, best: &Best) -> Vec<f64> {
-    let mut r = vec![0.0f64; best.score.0 as usize];
+    let mut r = vec![0.0f64; best.score.1 as usize];
     for (&key, &i) in best.keys.iter().zip(&best.perm) {
+        if key == NONE {
+            continue;
+        }
         let s = pr.items[i as usize];
         let (sheet, ry, _, vs) = pr.decode(s, key);
-        r[sheet as usize] = r[sheet as usize].max((ry + pr.vt(s, vs)[1]) as f64 * pr.res + pr.margin);
+        r[sheet as usize] = r[sheet as usize].max((ry + pr.vt(s, vs)[1]) as f64 * pr.res + pr.origin[1]);
     }
     r
 }
@@ -175,7 +242,12 @@ pub fn export(pr: &Problem, best: &Best, out: &str, outline: bool) -> Result<Vec
     let placed = placements(pr, best);
     let reach = sheet_reach(pr, best);
     let mut json = String::new();
-    let _ = write!(json, "{{\n \"sheet_mm\": [{sw}, {sh}], \"margin_mm\": {}, \"res_mm\": {},\n \"placements\": [", pr.margin, pr.res);
+    let _ = write!(json, "{{\n \"sheet_mm\": [{sw}, {sh}], \"margin_mm\": {}, \"res_mm\": {},", pr.margin, pr.res);
+    if pr.stock.irregular() {
+        let _ = write!(json, "\n \"stock\": {},", pr.stock.json());
+    }
+    let missing = unplaced(pr, best);
+    let _ = write!(json, "\n \"unplaced\": [{}],\n \"placements\": [", missing.iter().map(|u| json_str(u)).collect::<Vec<_>>().join(", "));
     for (n, p) in placed.iter().enumerate() {
         let _ = write!(
             json,
@@ -187,14 +259,15 @@ pub fn export(pr: &Problem, best: &Best, out: &str, outline: bool) -> Result<Vec
     }
     json.push_str("\n ],\n \"sheets\": [");
     let mut lines = vec![];
-    for k in 0..best.score.0 as usize {
+    let drawing = outline.then(|| pr.stock.svg());
+    for k in 0..best.score.1 as usize {
         let path = format!("{out}/sheet-{}.svg", k + 1);
         let its: Vec<(&svg::Part, svg::M3, String)> =
             placed.iter().filter(|p| p.sheet as usize == k).map(|p| (&pr.shapes[p.shape as usize].part, p.matrix, p.label.clone())).collect();
-        svg::write_sheet(&path, sw, sh, &its, outline).map_err(|e| format!("{path}: {e}"))?;
+        svg::write_sheet(&path, sw, sh, &its, drawing.as_deref()).map_err(|e| format!("{path}: {e}"))?;
         let used: f64 = placed.iter().filter(|p| p.sheet as usize == k).map(|p| pr.shapes[p.shape as usize].area).sum();
-        lines.push(format!("{path}: {} part(s), used to {:.1} of {sh:.1} mm, {:.0}% of the sheet area", its.len(), reach[k], 100.0 * used / (sw * sh)));
-        let _ = write!(json, "{}\n  {{\"file\": {}, \"parts\": {}, \"used_height_mm\": {}, \"utilisation\": {}}}", if k > 0 { "," } else { "" }, json_str(&path), its.len(), reach[k], used / (sw * sh));
+        lines.push(format!("{path}: {} part(s), used to {:.1} of {sh:.1} mm, {:.0}% of the sheet area", its.len(), reach[k], 100.0 * used / pr.area));
+        let _ = write!(json, "{}\n  {{\"file\": {}, \"parts\": {}, \"used_height_mm\": {}, \"utilisation\": {}}}", if k > 0 { "," } else { "" }, json_str(&path), its.len(), reach[k], used / pr.area);
     }
     json.push_str("\n ]\n}\n");
     std::fs::write(format!("{out}/placements.json"), json).map_err(|e| e.to_string())?;
@@ -247,7 +320,7 @@ impl Trace {
             self.out,
             "{}\n  {{\"t\": {:.4}, \"generation\": {}, \"evaluated\": {}, \"sheets\": {}, \"reach_mm\": {:.2}, \"items\": [{}]}}",
             if first { "" } else { "," },
-            p.elapsed, p.generation, p.evaluated, p.best.score.0, sheet_reach(pr, p.best).last().copied().unwrap_or(0.0), items.join(", ")
+            p.elapsed, p.generation, p.evaluated, p.best.score.1, sheet_reach(pr, p.best).last().copied().unwrap_or(0.0), items.join(", ")
         );
     }
 
