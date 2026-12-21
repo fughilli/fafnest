@@ -255,6 +255,11 @@ impl App {
             ui.add(egui::DragValue::new(&mut self.rotations).range(1..=72));
         });
         ui.horizontal(|ui| {
+            ui.label("per-part angles");
+            ui.add(egui::DragValue::new(&mut self.s.part_angles).range(0..=360))
+                .on_hover_text("Let the search give individual parts any of N evenly spaced angles (0 = off)");
+        });
+        ui.horizontal(|ui| {
             ui.label("time budget");
             ui.add(egui::DragValue::new(&mut self.s.time).range(1.0..=3600.0).suffix(" s"));
         });

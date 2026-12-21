@@ -1,6 +1,6 @@
 //! wgpu evaluator: nests a whole population of part orders at once. Each member has its own stack of bit-packed
 //! sheet grids. One command buffer per generation holds, for every placement step, a `search` dispatch (a
-//! workgroup per member x rotation sweeping rows top-down, rejecting rows by free-run length, scanning x with
+//! workgroup per member x base rotation sweeping rows top-down, rejecting rows by free-run length, scanning x with
 //! run skipping and early exit, atomicMin on the packed key), a `stamp` dispatch and a `runs` dispatch (ORs the winner's
 //! spacing mask into the grid; `runs` refreshes the touched rows' longest free run). No CPU round trip until the generation ends.
 //! Irregular stock (polygon sheets, exclusions) needs nothing special in these kernels: an `init` dispatch copies
@@ -75,12 +75,20 @@ fn row_check(row: u32, toff: u32, mw: u32, lroff: u32, h: u32, j: u32, x: u32) -
 @compute @workgroup_size(LANES)
 fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let m = wid.z;
-    let vs = wid.y;
     if (m >= P.pop) { return; }
     let bidx = m * P.n_items + P.step;
-    let shape = order[bidx];
-    if (vs >= stab[shape * 2u + 1u]) { return; }
-    let tb = (stab[shape * 2u] + vs) * 12u;
+    // order entry: shape | gene << 16; gene 0 = any base rotation (one workgroup each), g = variant slot g - 1 only
+    let entry = order[bidx];
+    let shape = entry & 0xffffu;
+    let gene = entry >> 16u;
+    var vs = wid.y;
+    if (gene == 0u) {
+        if (vs >= stab[shape * 4u + 2u]) { return; }
+    } else {
+        if (vs != 0u || gene > stab[shape * 4u + 1u]) { return; }
+        vs = gene - 1u;
+    }
+    let tb = (stab[shape * 4u] + vs) * 12u;
     let toff = vtab[tb];
     let h = vtab[tb + 1u];
     let w = vtab[tb + 2u];
@@ -147,7 +155,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rest = key / P.VMAX;
     let x = rest % P.W;
     let reach = rest / P.W;
-    let tb = (stab[order[bidx] * 2u] + vs) * 12u;
+    let tb = (stab[(order[bidx] & 0xffffu) * 4u] + vs) * 12u;
     let h = vtab[tb + 1u];
     let soff = vtab[tb + 4u];
     let sh = vtab[tb + 5u];
@@ -194,7 +202,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (key == 0xffffffffu) { return; }
     let vs = key % P.VMAX;
     let reach = key / P.VMAX / P.W;
-    let tb = (stab[order[bidx] * 2u] + vs) * 12u;
+    let tb = (stab[(order[bidx] & 0xffffu) * 4u] + vs) * 12u;
     let h = vtab[tb + 1u];
     let sh = vtab[tb + 5u];
     let spad = vtab[tb + 8u];
@@ -457,12 +465,14 @@ impl Evaluator for Gpu<'_> {
                 pass.set_pipeline(&self.init);
                 pass.dispatch_workgroups((pr.h * pr.ww).div_ceil(64).min(65535), self.smax, pop as u32);
             }
+            // workgroups per member: one per base rotation (a fixed gene uses only the first)
+            let vbase = (0..pr.shapes.len() as u32).map(|k| pr.counts(k).1).max().unwrap_or(0).max(1);
             let stamp_groups = pr.max_stamp_words.div_ceil(64).max(1);
             let runs_groups = pr.max_stamp_rows.div_ceil(64).max(1);
             for step in 0..n {
                 pass.set_bind_group(0, &self.bind, &[(step as u64 * STRIDE) as u32]);
                 pass.set_pipeline(&self.search);
-                pass.dispatch_workgroups(1, pr.vmax, pop as u32);
+                pass.dispatch_workgroups(1, vbase, pop as u32);
                 pass.set_pipeline(&self.stamp);
                 pass.dispatch_workgroups(stamp_groups, 1, pop as u32);
                 pass.set_pipeline(&self.runs);

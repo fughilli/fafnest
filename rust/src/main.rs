@@ -52,6 +52,9 @@ struct Args {
     /// Explicit comma-separated rotation angles in degrees (overrides --rotations)
     #[arg(long)]
     angles: Option<String>,
+    /// Also let the search give individual parts any of N evenly spaced angles (e.g. 72 = 5° steps; 0 = off)
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    part_angles: u32,
     /// Search time budget in seconds
     #[arg(long, default_value_t = 10.0)]
     time: f64,
@@ -90,6 +93,35 @@ struct Args {
     /// Evaluate random orders on both GPU and CPU and compare (debugging)
     #[arg(long, hide = true)]
     verify_gpu: bool,
+    /// Use the angle-tree CPU evaluator
+    #[arg(long, hide = true)]
+    tree: bool,
+    /// With --tree: rank placements by the part's centre row instead of its bottom edge
+    #[arg(long, hide = true)]
+    centre: bool,
+    /// With --verify-tree: also compare against the brute-force reference on this many orders
+    #[arg(long, hide = true, default_value_t = 0)]
+    verify_brute: usize,
+    /// Evaluate N random orders with the angle tree and the plain CPU evaluator, compare and time them
+    #[arg(long, hide = true, value_name = "N")]
+    verify_tree: Option<usize>,
+}
+
+/// A shuffled order of every item; with a per-part angle pool, about half the items get a random fixed rotation.
+fn random_order(pr: &nest::Problem, rng: &mut nest::Rng) -> Vec<u32> {
+    let mut o: Vec<u32> = pr.items.clone();
+    for i in (1..o.len()).rev() {
+        o.swap(i, rng.below(i + 1));
+    }
+    if pr.has_pool() {
+        for e in o.iter_mut() {
+            let n = pr.counts(*e).0;
+            if n > 0 && rng.unit() < 0.5 {
+                *e |= (rng.below(n as usize) as u32 + 1) << nest::GENE_SHIFT;
+            }
+        }
+    }
+    o
 }
 
 fn main() {
@@ -131,6 +163,7 @@ fn run(a: Args) -> Result<(), String> {
             Some(s) => s.split(',').map(|v| v.trim().parse::<f64>().map_err(|_| format!("bad angle {v}"))).collect::<Result<_, _>>()?,
             None => job::evenly_spaced(a.rotations),
         },
+        part_angles: a.part_angles,
         holes: a.holes,
         user_unit: a.user_unit,
         population: a.population,
@@ -153,16 +186,56 @@ fn run(a: Args) -> Result<(), String> {
     let (pr, smax) = job::prepare(&specs, &s, &warn)?;
     say!("prepared {} part(s), {} to place, grid {}x{} cells, in {:.2}s", pr.shapes.len(), pr.items.len(), pr.w, pr.h, t0.elapsed().as_secs_f64());
 
-    let mut ev = job::evaluator(&pr, smax, &s, &warn);
+    if let Some(n) = a.verify_tree {
+        let mut rng = nest::Rng::new(a.seed + 11);
+        let orders: Vec<Vec<u32>> = (0..n)
+            .map(|_| {
+                random_order(&pr, &mut rng)
+            })
+            .collect();
+        let tb = Instant::now();
+        let rule = if a.centre { fafnest::tree::Anchor::Centre } else { fafnest::tree::Anchor::Bottom };
+        let tc = fafnest::tree::TreeCpu::new(&pr, smax, rule);
+        let build = tb.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        let c: Vec<Vec<u32>> = orders.par_iter().map(|o| if a.centre { fafnest::tree::eval_tree(&pr, &tc.trees, o, smax).0 } else { nest::eval_one(&pr, o, smax) }).collect();
+        let brute = orders.iter().take(a.verify_brute).zip(&c).filter(|(o, k)| &fafnest::tree::eval_reference(&pr, o, smax, rule) == *k).count();
+        if a.verify_brute > 0 {
+            say!("verify-tree: {brute} of {} orders identical to the brute-force reference", a.verify_brute.min(n));
+            if brute != a.verify_brute.min(n) {
+                return Err("angle tree and brute-force reference disagree".into());
+            }
+        }
+        let plain = t1.elapsed().as_secs_f64();
+        let t2 = Instant::now();
+        let g: Vec<(Vec<u32>, u64)> = orders.par_iter().map(|o| fafnest::tree::eval_tree(&pr, &tc.trees, o, smax)).collect();
+        let tree = t2.elapsed().as_secs_f64();
+        let same = g.iter().zip(&c).filter(|(x, y)| &x.0 == *y).count();
+        let tests: u64 = g.iter().map(|x| x.1).sum();
+        say!(
+            "verify-tree: {same} of {n} orders identical; plain {:.1} nests/s, tree {:.1} nests/s ({:.1}x), tree build {build:.2}s, {:.0} run tests/nest, {} variants max",
+            n as f64 / plain,
+            n as f64 / tree,
+            plain / tree,
+            tests as f64 / n as f64,
+            pr.vmax
+        );
+        if same != n {
+            for (i, (x, y)) in g.iter().zip(&c).enumerate().filter(|(_, (x, y))| &x.0 != *y).take(3) {
+                let k = x.0.iter().zip(y.iter()).position(|(p, q)| p != q).unwrap();
+                say!("  order {i}, step {k} (shape {}): tree {} plain {}", orders[i][k], x.0[k], y[k]);
+            }
+            return Err("angle tree and plain evaluator disagree".into());
+        }
+        return Ok(());
+    }
+    let rule = if a.centre { fafnest::tree::Anchor::Centre } else { fafnest::tree::Anchor::Bottom };
+    let mut ev: Box<dyn nest::Evaluator> = if a.tree { Box::new(fafnest::tree::TreeCpu::new(&pr, smax, rule)) } else { job::evaluator(&pr, smax, &s, &warn) };
     if a.verify_gpu {
         let mut rng = nest::Rng::new(a.seed + 7);
         let orders: Vec<Vec<u32>> = (0..ev.capacity().min(64))
             .map(|_| {
-                let mut o: Vec<u32> = pr.items.clone();
-                for i in (1..o.len()).rev() {
-                    o.swap(i, rng.below(i + 1));
-                }
-                o
+                random_order(&pr, &mut rng)
             })
             .collect();
         let g = ev.eval(&orders);

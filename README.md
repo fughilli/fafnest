@@ -85,6 +85,7 @@ SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--use
 | `--res` | 0.5 mm | raster cell; smaller packs tighter and runs slower |
 | `--tolerance` | 0.25 mm | decimation tolerance of the nesting proxy |
 | `--rotations N` / `--angles a,b,..` | 4 | rotations to try |
+| `--part-angles N` | 0 (off) | let the search give individual parts any of N evenly spaced angles (Rust only) |
 | `--holes` | off | let small parts nest inside other parts' holes |
 | `--time` | 10 s | search budget |
 | `--cpu` / `--gpu-only` | hybrid | pick the engine |
@@ -123,6 +124,11 @@ parts overlapping. A failed check exits non-zero.
 5. **Search part orders.** A (μ+λ) evolution: a population of orders is nested in one batch, the best few are
    mutated (swaps, moves, reversals) into the next generation. Generation size adapts so a generation takes about
    a second, so big jobs still iterate.
+   - *Per-part angles* (`--part-angles N`): each part also carries a rotation gene: either "the placement rule
+     picks among `--rotations`" or one fixed angle from the pool of N. Mutations reset a gene, pick any angle,
+     nudge it to a neighbouring angle, or give a whole group of look-alike parts (a set of ribs) one shared tilt,
+     optionally alternating with its half turn so they can nest as a parallel array. A fixed gene costs one
+     rotation per placement, so a big pool stays cheap to evaluate; the CPU, GPU and hybrid engines all honour it.
 6. **Export.** Each part's original SVG elements go into the sheet under `matrix(placement × viewBox scale)`, with
    ids prefixed per copy so `url(#...)` references don't collide.
 
@@ -167,6 +173,9 @@ writes `lamp-search.mp4/.gif` (the best nest morphing between improvements, with
   rows have gaps (hollow or strongly curved outlines): such a row straddling an obstacle steps cell by cell.
 - Placement is greedy bottom-left; trying more rotations is not always better (a tilted part can reach less
   far now and waste space later).
+- `--part-angles` places parts that only fit tilted (a slat longer than the sheet is wide goes in diagonally),
+  but on the lamp kit it has not beaten plain 4 rotations: 30 s searches over 5 seeds averaged 709 mm without
+  it and 712-718 mm with pools of 40 or 360 angles, shared rib tilts included.
 
 ## Repository
 
