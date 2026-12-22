@@ -1,5 +1,6 @@
 //! The pipeline shared by the CLI and the GUI: settings -> shapes -> problem -> evaluator -> search -> export.
 
+use crate::singulate;
 use crate::nest::{self, Best, Evaluator, Problem, Shape, NONE};
 use crate::stock::Stock;
 use crate::svg;
@@ -308,6 +309,40 @@ fn json_m(m: &svg::M3) -> String {
 
 /// Write sheet-N.svg files and placements.json; returns one summary line per sheet.
 pub fn export(pr: &Problem, best: &Best, out: &str, outline: bool) -> Result<Vec<String>, String> {
+    export_with(pr, best, out, outline, None)
+}
+
+/// The outer outline of every part placed on one sheet (stock frame): each part's closed contour enclosing the
+/// most area.
+pub fn part_outlines(pr: &Problem, placed: &[Placed], sheet: u32) -> Vec<Vec<svg::P>> {
+    placed
+        .iter()
+        .filter(|p| p.sheet == sheet)
+        .filter_map(|p| {
+            pr.shapes[p.shape as usize]
+                .part
+                .polylines(0.05)
+                .into_iter()
+                .filter(|(q, c)| *c && q.len() >= 3)
+                .map(|(q, _)| q.into_iter().map(|v| svg::apply(&p.matrix, v)).collect::<Vec<_>>())
+                .max_by(|a, b| crate::geom::ring_area(a).abs().total_cmp(&crate::geom::ring_area(b).abs()))
+        })
+        .collect()
+}
+
+/// SVG group of singulation chords (cut them after the parts).
+fn chords_svg(s: &singulate::Singulation) -> String {
+    let mut g = String::from(" <g id=\"singulation\" inkscape:label=\"singulation: cut after the parts\" fill=\"none\" stroke=\"#00a000\" stroke-width=\"0.1\">\n");
+    for (i, [a, b]) in s.chords.iter().enumerate() {
+        let _ = writeln!(g, "  <path id=\"chord{}\" d=\"M{:.4},{:.4} L{:.4},{:.4}\"/>", i + 1, a[0], a[1], b[0], b[1]);
+    }
+    g.push_str(" </g>\n");
+    g
+}
+
+/// `export`, optionally singulating each sheet's drop sheet: the chords go into sheet-N.svg (group
+/// "singulation"), placements.json and remnant-N.json (whose outline becomes the piece kept for reuse).
+pub fn export_with(pr: &Problem, best: &Best, out: &str, outline: bool, sing: Option<&singulate::Params>) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{out}: {e}"))?;
     let (sw, sh) = pr.sheet;
     let placed = placements(pr, best);
@@ -335,19 +370,45 @@ pub fn export(pr: &Problem, best: &Best, out: &str, outline: bool) -> Result<Vec
         let path = format!("{out}/sheet-{}.svg", k + 1);
         let its: Vec<(&svg::Part, svg::M3, String)> =
             placed.iter().filter(|p| p.sheet as usize == k).map(|p| (&pr.shapes[p.shape as usize].part, p.matrix, p.label.clone())).collect();
-        svg::write_sheet(&path, sw, sh, &its, drawing.as_deref()).map_err(|e| format!("{path}: {e}"))?;
-        let used: f64 = placed.iter().filter(|p| p.sheet as usize == k).map(|p| pr.shapes[p.shape as usize].area).sum();
         let (fa, fr) = free_rect(pr, best, k as u32);
+        let cut = sing.map(|sp| singulate::singulate(&pr.stock, &part_outlines(pr, &placed, k as u32), (fa > 0.0).then_some(fr), sp));
+        let mut extra = drawing.clone().unwrap_or_default();
+        if let Some(c) = &cut {
+            extra.push_str(&chords_svg(c));
+        }
+        svg::write_sheet(&path, sw, sh, &its, (!extra.is_empty()).then_some(extra.as_str())).map_err(|e| format!("{path}: {e}"))?;
+        let used: f64 = placed.iter().filter(|p| p.sheet as usize == k).map(|p| pr.shapes[p.shape as usize].area).sum();
         let rem = format!("{out}/remnant-{}.json", k + 1);
-        std::fs::write(&rem, remnant(pr, &placed, k as u32, fr)).map_err(|e| format!("{rem}: {e}"))?;
+        std::fs::write(&rem, remnant_with(pr, &placed, k as u32, fr, cut.as_ref())).map_err(|e| format!("{rem}: {e}"))?;
         lines.push(format!(
             "{path}: {} part(s), used to {:.1} of {sh:.1} mm, {:.0}% of the sheet area; largest free rectangle {:.0} x {:.0} mm ({rem})",
             its.len(), reach[k], 100.0 * used / pr.area, fr[2], fr[3]
         ));
+        if let Some(c) = &cut {
+            lines.push(format!(
+                "  singulation: {} chord(s), {:.0} mm of cutting; the skeleton falls into {} piece(s), the largest {:.0} mm across{}{}{}",
+                c.chords.len(), c.length, c.pieces, c.largest_scrap,
+                match &c.remnant { Some(_) => format!("; the reusable remnant ({:.0} cm2) stays whole", c.remnant_area / 100.0), None => String::new() },
+                if c.oversize > 0 { format!("; {} loose piece(s) larger than --scrap-max (gaps wider than --chord-max)", c.oversize) } else { String::new() },
+                if c.unresolved > 0 {
+                    format!("; WARNING: {} piece(s) still hooked round parts, near {} (raise --chord-max?)", c.unresolved,
+                        c.unresolved_at.iter().map(|q| format!("({:.0}, {:.0})", q[0], q[1])).collect::<Vec<_>>().join(", "))
+                } else { String::new() }
+            ));
+        }
+        let sing_json = match &cut {
+            None => String::new(),
+            Some(c) => format!(
+                ", \"singulation\": {{\"chords_mm\": [{}], \"length_mm\": {:.1}, \"scrap_pieces\": {}, \"largest_scrap_mm\": {:.1}, \"oversize\": {}, \"unresolved\": {}, \"unresolved_at_mm\": [{}], \"remnant_area_mm2\": {:.0}}}",
+                c.chords.iter().map(|[a, b]| format!("[[{:.4}, {:.4}], [{:.4}, {:.4}]]", a[0], a[1], b[0], b[1])).collect::<Vec<_>>().join(", "),
+                c.length, c.pieces, c.largest_scrap, c.oversize, c.unresolved,
+                c.unresolved_at.iter().map(|q| format!("[{:.1}, {:.1}]", q[0], q[1])).collect::<Vec<_>>().join(", "), c.remnant_area
+            ),
+        };
         let _ = write!(
             json,
-            "{}\n  {{\"file\": {}, \"parts\": {}, \"used_height_mm\": {}, \"utilisation\": {}, \"free_rect_mm\": [{:.2}, {:.2}, {:.2}, {:.2}], \"free_rect_area_mm2\": {:.0}, \"remnant\": {}}}",
-            if k > 0 { "," } else { "" }, json_str(&path), its.len(), reach[k], used / pr.area, fr[0], fr[1], fr[2], fr[3], fa, json_str(&rem)
+            "{}\n  {{\"file\": {}, \"parts\": {}, \"used_height_mm\": {}, \"utilisation\": {}, \"free_rect_mm\": [{:.2}, {:.2}, {:.2}, {:.2}], \"free_rect_area_mm2\": {:.0}, \"remnant\": {}{}}}",
+            if k > 0 { "," } else { "" }, json_str(&path), its.len(), reach[k], used / pr.area, fr[0], fr[1], fr[2], fr[3], fa, json_str(&rem), sing_json
         );
     }
     json.push_str("\n ]\n}\n");
@@ -364,8 +425,22 @@ pub fn free_rect(pr: &Problem, best: &Best, sheet: u32) -> (f64, [f64; 4]) {
 /// What is left of a sheet once its parts are cut, as stock JSON for `--sheet-json`: the sheet's stock plus
 /// every placed part's outline as an exclusion (closed contours filled, open ones as lines).
 pub fn remnant(pr: &Problem, placed: &[Placed], sheet: u32, free: [f64; 4]) -> String {
+    remnant_with(pr, placed, sheet, free, None)
+}
+
+/// `remnant`, after singulation: the stock outline becomes the outline of the piece kept for reuse (the rest of
+/// the skeleton falls away as scrap) and every chord is added as a cut line.
+pub fn remnant_with(pr: &Problem, placed: &[Placed], sheet: u32, free: [f64; 4], sing: Option<&singulate::Singulation>) -> String {
     let mut st = pr.stock.clone();
     st.rect = false;
+    if let Some(s) = sing {
+        if let Some(r) = &s.remnant {
+            st.outline = r.clone();
+        }
+        for [a, b] in &s.chords {
+            st.exclusions.push((vec![*a, *b], false));
+        }
+    }
     for p in placed.iter().filter(|p| p.sheet == sheet) {
         for (poly, closed) in pr.shapes[p.shape as usize].part.polylines(0.05) {
             let q: Vec<svg::P> = crate::geom::rdp(&poly, 0.02).into_iter().map(|v| svg::apply(&p.matrix, v)).collect();
