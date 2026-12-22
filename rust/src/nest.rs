@@ -51,6 +51,59 @@ pub fn row_maxrun(occ: &[u32], row: usize, w: usize) -> u32 {
     best
 }
 
+/// What the search optimises after placing as much as it can on as few sheets as it can.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Objective {
+    /// how far the last sheet is used (shortest strip)
+    #[default]
+    Length,
+    /// the largest free axis-aligned rectangle left on the last sheet: the most reusable offcut
+    Remnant,
+}
+
+/// The sheet edge parts are packed against. The engine always fills its grid from the top; the other edges are
+/// the stock rotated into that frame (never mirrored: parts must not flip).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Fill {
+    #[default]
+    Top,
+    Left,
+    Bottom,
+    Right,
+}
+
+impl Fill {
+    pub const ALL: [Fill; 4] = [Fill::Top, Fill::Left, Fill::Bottom, Fill::Right];
+
+    /// Sheet frame -> engine frame, and the engine frame's size, for a sheet of size (w, h).
+    pub fn to_engine(self, (w, h): (f64, f64)) -> (M3, (f64, f64)) {
+        let m = |a: f64, b: f64, c: f64, d: f64, e: f64, f: f64| [[a, b, e], [c, d, f], [0.0, 0.0, 1.0]];
+        match self {
+            Fill::Top => (m(1.0, 0.0, 0.0, 1.0, 0.0, 0.0), (w, h)),
+            Fill::Left => (m(0.0, -1.0, 1.0, 0.0, h, 0.0), (h, w)),      // (x, y) -> (h - y, x)
+            Fill::Bottom => (m(-1.0, 0.0, 0.0, -1.0, w, h), (w, h)),     // (x, y) -> (w - x, h - y)
+            Fill::Right => (m(0.0, 1.0, -1.0, 0.0, 0.0, w), (h, w)),     // (x, y) -> (y, w - x)
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Fill::Top => "top",
+            Fill::Left => "left",
+            Fill::Bottom => "bottom",
+            Fill::Right => "right",
+        }
+    }
+}
+
+/// Inverse of a rotation-plus-shift matrix.
+fn rigid_inverse(m: &M3) -> M3 {
+    let (a, b, c, d) = (m[0][0], m[0][1], m[1][0], m[1][1]);
+    let (e, f) = (m[0][2], m[1][2]);
+    // R^T, -R^T t
+    [[a, c, -(a * e + c * f)], [b, d, -(b * e + d * f)], [0.0, 0.0, 1.0]]
+}
+
 pub struct Variant {
     pub angle: f64,
     pub test: Grid,
@@ -154,12 +207,23 @@ pub struct Problem {
     /// per shape: the gene to start from: 0 (the rule's choice of base rotation) when a base rotation fits on an
     /// empty sheet, else the first per-part angle that does
     pub default_gene: Vec<u32>,
+    pub objective: Objective,
+    /// the edge parts pack against, and the engine frame -> sheet frame transform (`origin` and the grid live in
+    /// the engine frame; `stock`, `sheet` and every matrix handed out are in the sheet's own frame)
+    pub fill: Fill,
+    pub to_sheet: M3,
 }
 
 impl Problem {
     /// Shapes whose masks exceed the grid at every rotation keep no variants: their copies are never placed.
-    pub fn new(mut shapes: Vec<Shape>, items: Vec<u32>, stock: Stock, margin: f64, res: f64) -> Result<Problem, String> {
-        let (origin, w, h) = stock.frame(margin, res);
+    pub fn new(shapes: Vec<Shape>, items: Vec<u32>, stock: Stock, margin: f64, res: f64) -> Result<Problem, String> {
+        Problem::with_fill(shapes, items, stock, margin, res, Fill::Top)
+    }
+
+    pub fn with_fill(mut shapes: Vec<Shape>, items: Vec<u32>, stock: Stock, margin: f64, res: f64, fill: Fill) -> Result<Problem, String> {
+        let (to_engine, esize) = fill.to_engine(stock.size);
+        let engine = if fill == Fill::Top { stock.clone() } else { stock.transformed(&to_engine, esize) };
+        let (origin, w, h) = engine.frame(margin, res);
         if w < 1 || h < 1 {
             return Err("sheet is smaller than its margins".into());
         }
@@ -190,7 +254,7 @@ impl Problem {
             }
         }
         let ww = w.div_ceil(32) + 1;
-        let blocked = stock.blocked(origin, w as usize, h as usize, margin, res);
+        let blocked = engine.blocked(origin, w as usize, h as usize, margin, res);
         let irregular = blocked.d.contains(&true);
         let base_off = masks.len() as u32;
         if irregular {
@@ -229,6 +293,9 @@ impl Problem {
             irregular,
             base_off,
             default_gene: vec![],
+            objective: Objective::Length,
+            fill,
+            to_sheet: rigid_inverse(&to_engine),
         };
         // a shape with no free position on an empty sheet never will have one: give it no variants in the tables,
         // so neither evaluator searches for it again
@@ -305,7 +372,9 @@ impl Problem {
         (yg / self.h, yg % self.h, x, vs)
     }
 
-    /// (unplaced area in cells + copies, sheets used, reach on the last sheet, total reach) from one member's keys.
+    /// (unplaced area in cells + copies, sheets used, objective, total reach) from one member's keys. The
+    /// objective is the reach on the last sheet, or with `Objective::Remnant` the free area outside the largest
+    /// free rectangle there (coarse cells), so smaller is better either way.
     pub fn score(&self, shapes: &[u32], keys: &[u32]) -> Score {
         let mut unplaced = 0u64;
         let mut ext: Vec<u64> = vec![];
@@ -321,14 +390,100 @@ impl Problem {
             let reach = (ry + self.vt(s, vs)[1]) as u64;
             ext[sheet as usize] = ext[sheet as usize].max(reach);
         }
-        (unplaced, ext.len() as u64, ext.last().copied().unwrap_or(0), ext.iter().sum())
+        let last = ext.last().copied().unwrap_or(0);
+        let obj = match self.objective {
+            Objective::Length => last,
+            Objective::Remnant if ext.is_empty() => 0,
+            Objective::Remnant => {
+                let (cells, best, _) = self.free_rect_cells(shapes, keys, ext.len() as u32 - 1);
+                cells - best
+            }
+        };
+        (unplaced, ext.len() as u64, obj, ext.iter().sum())
+    }
+
+    /// Coarse cell size (in grid cells) of the remnant measure: about 2 mm, at most 256 coarse cells across.
+    fn coarse(&self) -> usize {
+        let f = (2.0 / self.res).round().max(1.0) as usize;
+        f.max((self.w.max(self.h) as usize).div_ceil(256))
+    }
+
+    /// Largest free axis-aligned rectangle on one sheet of a result, on a coarse grid (a coarse cell is free only if
+    /// all its cells are): (coarse cells in the grid, cells in the rectangle, rectangle (x0, y0, x1, y1) in grid cells).
+    pub fn free_rect_cells(&self, shapes: &[u32], keys: &[u32], sheet: u32) -> (u64, u64, [usize; 4]) {
+        let (w, h, ww) = (self.w as usize, self.h as usize, self.ww as usize);
+        let (mut occ, mut loss) = fresh(self, 1);
+        for (&s, &k) in shapes.iter().zip(keys) {
+            if k == NONE || self.decode(s, k).0 != sheet {
+                continue;
+            }
+            // stamp onto the single sheet: same cells, sheet 0
+            let k0 = k - sheet * self.h * self.w * self.vmax;
+            stamp(self, &mut occ, &mut loss, s, k0);
+        }
+        let f = self.coarse();
+        let (cw, ch) = (w / f, h / f);
+        let mut heights = vec![0u32; cw];
+        let mut row = vec![0u32; ww];
+        let mut best = (0u64, [0usize; 4]);
+        let mut stack: Vec<(usize, u32)> = Vec::with_capacity(cw + 1);
+        for cy in 0..ch {
+            row.iter_mut().for_each(|x| *x = 0);
+            for y in cy * f..cy * f + f {
+                for (r, o) in row.iter_mut().zip(&occ[y * ww..y * ww + ww]) {
+                    *r |= o;
+                }
+            }
+            for (cx, hgt) in heights.iter_mut().enumerate() {
+                let (x0, x1) = (cx * f, cx * f + f);
+                let mut busy = false;
+                let mut x = x0;
+                while x < x1 && !busy {
+                    let (k, o) = (x >> 5, x & 31);
+                    let n = (32 - o).min(x1 - x);
+                    let m = if n == 32 { u32::MAX } else { ((1u32 << n) - 1) << o };
+                    busy = row[k] & m != 0;
+                    x += n;
+                }
+                *hgt = if busy { 0 } else { *hgt + 1 };
+            }
+            // largest rectangle under the histogram
+            stack.clear();
+            for i in 0..=cw {
+                let hi = if i < cw { heights[i] } else { 0 };
+                let mut start = i;
+                while let Some(&(j, hj)) = stack.last() {
+                    if hj < hi {
+                        break;
+                    }
+                    stack.pop();
+                    let a = hj as u64 * (i - j) as u64;
+                    if a > best.0 {
+                        best = (a, [j * f, (cy + 1 - hj as usize) * f, i * f, (cy + 1) * f]);
+                    }
+                    start = j;
+                }
+                stack.push((start, hi));
+            }
+        }
+        ((cw * ch) as u64, best.0, best.1)
+    }
+
+    /// The largest free rectangle on a sheet in mm: (area mm^2, [x, y, width, height] on the sheet).
+    pub fn free_rect(&self, shapes: &[u32], keys: &[u32], sheet: u32) -> (f64, [f64; 4]) {
+        let (_, _, r) = self.free_rect_cells(shapes, keys, sheet);
+        let a = svg::apply(&self.to_sheet, [self.origin[0] + r[0] as f64 * self.res, self.origin[1] + r[1] as f64 * self.res]);
+        let b = svg::apply(&self.to_sheet, [self.origin[0] + r[2] as f64 * self.res, self.origin[1] + r[3] as f64 * self.res]);
+        let (rw, rh) = ((a[0] - b[0]).abs(), (a[1] - b[1]).abs());
+        (rw * rh, [a[0].min(b[0]), a[1].min(b[1]), rw, rh])
     }
 
     pub fn matrix(&self, shape: u32, key: u32) -> (u32, M3, f64) {
         let (sheet, ry, x, vs) = self.decode(shape, key);
         let v = &self.shapes[shape as usize].variants[vs as usize];
         let t = [self.origin[0] + x as f64 * self.res - v.origin[0], self.origin[1] + ry as f64 * self.res - v.origin[1]];
-        (sheet, svg::mul(&svg::translate3(t[0], t[1]), &svg::rot3(v.angle)), v.angle)
+        let m = svg::mul(&self.to_sheet, &svg::mul(&svg::translate3(t[0], t[1]), &svg::rot3(v.angle)));
+        (sheet, m, m[1][0].atan2(m[0][0]).to_degrees().rem_euclid(360.0))
     }
 }
 
@@ -739,9 +894,12 @@ pub fn search(
         let keys = ev.eval(&orders);
         evaluated += popn.len() as u64;
         let mut improved = false;
-        for ((o, g), ks) in popn.iter().zip(&keys) {
-            let shapes: Vec<u32> = o.iter().map(|&i| pr.items[i as usize]).collect();
-            let sc = pr.score(&shapes, ks);
+        let scores: Vec<Score> = popn
+            .par_iter()
+            .zip(&keys)
+            .map(|((o, _), ks)| pr.score(&o.iter().map(|&i| pr.items[i as usize]).collect::<Vec<u32>>(), ks))
+            .collect();
+        for (((o, g), ks), &sc) in popn.iter().zip(&keys).zip(&scores) {
             if best.as_ref().is_none_or(|b| sc < b.score) {
                 improved = true;
                 best = Some(Best { perm: o.clone(), genes: g.clone(), keys: ks.clone(), score: sc, evaluated: 0 });

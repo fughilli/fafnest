@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Render animations from a fafnest --trace file.
+"""Render animations from fafnest --trace files.
 
     fafnest parts/*.svg --sheet 8x30 --units in --trace trace.json
     python3 tools/animate.py trace.json -o media/lamp        # -> lamp-search.mp4/.gif, lamp-build.mp4/.gif
+    python3 tools/animate.py --chain job1.json job2.json job3.json -o media/reuse   # -> reuse-chain.mp4/.gif
 
 search: the best nest so far, morphing between successive improvements (parts glide and rotate about their
         centroids), with the real search clock and counters.
 build:  the final nest assembled in placement order, each part sliding in against the packing direction.
+chain:  stock reuse: several jobs, each nested into what the one before left (its remnant-N.json); every job
+        searches, settles, shows the largest free rectangle, and is cut out of the stock before the next.
+
+Sheets of any shape are drawn from the trace's stock (outline, holes, exclusions, earlier cuts). With
+--objective remnant the largest free rectangle is shown too (--free-rect forces it on or off).
 
 Needs rsvg-convert (librsvg) and ffmpeg on PATH."""
 import argparse
@@ -21,6 +27,37 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 BG, SHEET, MARGIN_LINE, TEXT = "#16181d", "#262a33", "#3a404c", "#c9d1d9"
+CUT, CUT_LINE, FREE = "#121317", "#4a3a33", "#5ac878"
+
+
+def path_d(p, closed):
+    return "M" + " L".join("%.2f,%.2f" % (x, y) for x, y in p) + (" Z" if closed else "")
+
+
+def stock_svg(stock, W, H, m):
+    """The stock's own drawing, in sheet mm: outline filled, closed exclusions cut out, open ones as lines."""
+    if stock is None or (len(stock["outline_mm"]) == 4 and not stock["exclude_mm"] and not stock["lines_mm"]
+                         and sorted(map(tuple, stock["outline_mm"])) == sorted([(0, 0), (W, 0), (W, H), (0, H)])):
+        return ('<rect width="%g" height="%g" rx="2" fill="%s"/>'
+                '<rect x="%g" y="%g" width="%g" height="%g" fill="none" stroke="%s" stroke-width="0.6" stroke-dasharray="3 3"/>'
+                % (W, H, SHEET, m, m, W - 2 * m, H - 2 * m, MARGIN_LINE))
+    out = ['<path d="%s" fill="%s" stroke="%s" stroke-width="0.6"/>' % (path_d(stock["outline_mm"], True), SHEET, MARGIN_LINE)]
+    if stock["exclude_mm"]:
+        out.append('<path d="%s" fill="%s" fill-rule="nonzero" stroke="%s" stroke-width="0.35"/>'
+                   % (" ".join(path_d(p, True) for p in stock["exclude_mm"]), CUT, CUT_LINE))
+    if stock["lines_mm"]:
+        out.append('<path d="%s" fill="none" stroke="%s" stroke-width="0.6"/>' % (" ".join(path_d(p, False) for p in stock["lines_mm"]), CUT_LINE))
+    return "".join(out)
+
+
+def free_svg(r, opacity=1.0):
+    if not r or r[2] <= 0 or r[3] <= 0:
+        return ""
+    x, y, w, h = r
+    fs = max(8.0, min(w, h) * 0.09)
+    return ('<g opacity="%.3f"><rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="%s" fill-opacity="0.13" stroke="%s" stroke-width="1" stroke-dasharray="5 3"/>'
+            '<text x="%.2f" y="%.2f" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="%.1f" fill="%s">%.0f × %.0f mm free</text></g>'
+            % (opacity, x, y, w, h, FREE, FREE, x + w / 2, y + h / 2 + fs * 0.35, fs, FREE, w, h))
 
 
 def area(p):
@@ -76,16 +113,23 @@ class Canvas:
             return "translate(%.3f %.3f) scale(%.6f) matrix(0 -1 1 0 0 %.6f)" % (self.pad, oy, self.k, self.W)
         return "translate(%.3f %.3f) scale(%.6f)" % (self.pad, oy, self.k)
 
-    def frame(self, defs, items, hud_text, m):
+    def frame(self, defs, items, hud_text, m, stock=None, free=None, overlay=""):
+        """items: (sheet, shape, matrix[, opacity]); free: (sheet, rect, opacity) drawn over the parts;
+        overlay: extra SVG in sheet 0's frame (cut-out effects)."""
         out = ['<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%d" height="%d">' % (self.width, self.height),
                defs, '<rect width="100%%" height="100%%" fill="%s"/>' % BG]
+        art = stock_svg(stock, self.W, self.H, m)
         for k in range(self.n):
-            out.append('<g transform="%s"><rect width="%g" height="%g" rx="2" fill="%s"/>'
-                       '<rect x="%g" y="%g" width="%g" height="%g" fill="none" stroke="%s" stroke-width="0.6" stroke-dasharray="3 3"/></g>'
-                       % (self.sheet_xf(k), self.W, self.H, SHEET, m, m, self.W - 2 * m, self.H - 2 * m, MARGIN_LINE))
-        for sheet, shape, M in items:
-            out.append('<g transform="%s"><use xlink:href="#s%d" transform="matrix(%s)"/></g>'
-                       % (self.sheet_xf(sheet), shape, " ".join("%.5f" % v for v in M)))
+            out.append('<g transform="%s">%s</g>' % (self.sheet_xf(k), art))
+        for it in items:
+            sheet, shape, M = it[:3]
+            op = ' opacity="%.3f"' % it[3] if len(it) > 3 and it[3] < 1 else ""
+            out.append('<g transform="%s"%s><use xlink:href="#s%d" transform="matrix(%s)"/></g>'
+                       % (self.sheet_xf(sheet), op, shape, " ".join("%.5f" % v for v in M)))
+        if overlay:
+            out.append('<g transform="%s">%s</g>' % (self.sheet_xf(0), overlay))
+        if free:
+            out.append('<g transform="%s">%s</g>' % (self.sheet_xf(free[0]), free_svg(free[1], free[2])))
         out.append('<text x="%d" y="%d" font-family="Helvetica, Arial, sans-serif" font-size="%d" fill="%s">%s</text>'
                    % (self.pad, int(self.hud * 0.7), int(self.hud * 0.42), TEXT, hud_text))
         out.append("</svg>")
@@ -136,9 +180,9 @@ def search_frames(tr, cent, tween, hold, end_hold):
                     its.append((b["sheet"], b["shape"], compose(lerp_angle(aa, ba, t), pos, c)))
                 tt = p["t"] + (f["t"] - p["t"]) * t
                 ev = int(p["evaluated"] + (f["evaluated"] - p["evaluated"]) * t)
-                out.append((its, hud(tt, ev, f["sheets"], p["reach_mm"] + (f["reach_mm"] - p["reach_mm"]) * t)))
+                out.append((its, hud(tt, ev, f["sheets"], p["reach_mm"] + (f["reach_mm"] - p["reach_mm"]) * t), None))
         for _ in range(end_hold if k == len(fr) - 1 else hold):
-            out.append((items, hud(f["t"], f["evaluated"], f["sheets"], f["reach_mm"])))
+            out.append((items, hud(f["t"], f["evaluated"], f["sheets"], f["reach_mm"]), (f["sheets"] - 1, f.get("free_rect_mm"), 1.0)))
     return out
 
 
@@ -159,17 +203,73 @@ def build_frames(tr, cent, travel, stagger, end_hold):
             dist = (1 - ease(t)) * (H * 1.05)            # arrive from beyond the far edge, against the packing direction
             its.append((it["sheet"], it["shape"], compose(ang, (pos[0], pos[1] + dist), cent[it["shape"]])))
         placed = sum(1 for k in range(len(order)) if n - k * stagger >= travel)
-        out.append((its, "fafnest  ·  placing %d / %d  ·  best of %s nests in %.2f s" % (placed, len(order), format(f["evaluated"], ","), f["t"])))
+        done = n >= (len(order) - 1) * stagger + travel
+        fr = (f["sheets"] - 1, f.get("free_rect_mm"), min(1.0, (n - (len(order) - 1) * stagger - travel) / 15)) if done else None
+        out.append((its, "fafnest  ·  placing %d / %d  ·  best of %s nests in %.2f s" % (placed, len(order), format(f["evaluated"], ","), f["t"]), fr))
     return out
 
 
-def render(name, frames, canvas, defs, margin, fps, out, gif_width):
+def chain_frames(traces, cents, tween, hold, settle, cut):
+    """Stock reuse: per job, its search (short holds), a settle on the result with the free rectangle, then the
+    parts are cut out (they darken into holes) and the next job, whose stock already has those holes, begins."""
+    out = []
+    for j, (tr, cent) in enumerate(zip(traces, cents)):
+        pre = "job %d / %d  ·  " % (j + 1, len(traces))
+        fr = tr["frames"]
+        for _ in range(20):   # the stock as this job finds it
+            out.append((j, [], pre + "%d parts to nest into what is left" % len(fr[-1]["items"]), None))
+        for k, f in enumerate(fr):
+            items = [(it["sheet"], it["shape"], it["matrix"]) for it in f["items"]]
+            if k > 0:
+                p = fr[k - 1]
+                for i in range(1, tween):
+                    t = ease(i / tween)
+                    its = []
+                    for a, b in zip(p["items"], f["items"]):
+                        c = cent[b["shape"]]
+                        (aa, ap), (ba, bp) = decompose(a["matrix"], c), decompose(b["matrix"], c)
+                        its.append((b["sheet"], b["shape"], compose(lerp_angle(aa, ba, t), (ap[0] + (bp[0] - ap[0]) * t, ap[1] + (bp[1] - ap[1]) * t), c)))
+                    out.append((j, its, pre + "searching  ·  %s nests" % format(int(p["evaluated"] + (f["evaluated"] - p["evaluated"]) * t), ","), None))
+            for _ in range(hold):
+                out.append((j, items, pre + "searching  ·  %s nests" % format(f["evaluated"], ","), (f["sheets"] - 1, f.get("free_rect_mm"), 0.55)))
+        last = fr[-1]
+        items = [(it["sheet"], it["shape"], it["matrix"]) for it in last["items"]]
+        r = last.get("free_rect_mm")
+        msg = pre + "%d parts placed in %.1f s  ·  largest free rectangle %.0f × %.0f mm" % (len(items), last["t"], r[2], r[3]) if r else pre + "done"
+        for _ in range(settle):
+            out.append((j, items, msg, (last["sheets"] - 1, r, 1.0)))
+        if j + 1 < len(traces):
+            for i in range(cut):   # cut out: the parts fade, the holes they leave stay (next job's stock has them)
+                t = ease((i + 1) / cut)
+                out.append((j, [it + (1 - t,) for it in items], pre + "cut", (last["sheets"] - 1, r, 1 - t), t))
+    return out
+
+
+def render(name, frames, canvas, defs, margin, fps, out, gif_width, stock=None, show_free=False):
+    """frames: (items, hud, free) for one trace (defs/stock fixed), or for --chain (job, items, hud, free[, cut t])
+    with defs, stock and margin per job."""
     tmp = tempfile.mkdtemp(prefix="fafnest-anim-")
     try:
         def one(k):
             svg = os.path.join(tmp, "f%05d.svg" % k)
+            f = frames[k]
+            if isinstance(f[0], int):    # chain
+                j, items, text, free = f[:4]
+                over = ""
+                if len(f) > 4:   # cutting: the next stock's holes darken in under the fading parts
+                    nxt = stock[j + 1]
+                    over = '<path d="%s" fill="%s" fill-opacity="%.3f" stroke="%s" stroke-opacity="%.3f" stroke-width="0.35"/>' % (
+                        " ".join(path_d(p, True) for p in nxt["exclude_mm"][len(stock[j]["exclude_mm"]):]), CUT, f[4], CUT_LINE, f[4])
+                    svg_text = canvas.frame(defs[j], [], text, margin[j], stock[j], free, over)
+                    svg_text = svg_text.replace("</svg>", "".join(
+                        '<g transform="%s" opacity="%.3f"><use xlink:href="#s%d" transform="matrix(%s)"/></g>' % (canvas.sheet_xf(it[0]), it[3], it[1], " ".join("%.5f" % v for v in it[2]))
+                        for it in items) + "</svg>")
+                else:
+                    svg_text = canvas.frame(defs[j], items, text, margin[j], stock[j], free if show_free else None)
+            else:
+                svg_text = canvas.frame(defs, f[0], f[1], margin, stock, f[2] if show_free else None)
             with open(svg, "w") as fh:
-                fh.write(canvas.frame(defs, frames[k][0], frames[k][1], margin))
+                fh.write(svg_text)
             subprocess.run(["rsvg-convert", "-b", BG, "-o", os.path.join(tmp, "f%05d.png" % k), svg], check=True)
             os.remove(svg)
         with ThreadPoolExecutor(os.cpu_count() or 4) as ex:
@@ -188,7 +288,9 @@ def render(name, frames, canvas, defs, margin, fps, out, gif_width):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("trace")
+    ap.add_argument("trace", nargs="?")
+    ap.add_argument("--chain", nargs="+", metavar="TRACE", help="stock reuse: traces of successive jobs, each nested into the last one's remnant")
+    ap.add_argument("--free-rect", choices=("on", "off"), help="show the largest free rectangle (default: on with --objective remnant)")
     ap.add_argument("-o", "--out", default="fafnest", help="output prefix (default: fafnest)")
     ap.add_argument("--width", type=int, default=1600, help="frame width in px")
     ap.add_argument("--gif-width", type=int, default=900)
@@ -198,19 +300,33 @@ def main():
     for tool in ("rsvg-convert", "ffmpeg"):
         if not shutil.which(tool):
             sys.exit("%s not found on PATH" % tool)
-    tr = json.load(open(a.trace))
-    if not tr["frames"]:
-        sys.exit("trace has no frames")
-    defs, cent = shape_defs(tr["shapes"])
-    nsheets = max(f["sheets"] for f in tr["frames"])
-    canvas = Canvas(tr["sheet_mm"], nsheets, a.width, hud=56)
     d = os.path.dirname(a.out)
     if d:
         os.makedirs(d, exist_ok=True)
+    if a.chain:
+        trs = [json.load(open(p)) for p in a.chain]
+        if any(not t["frames"] for t in trs):
+            sys.exit("a trace has no frames")
+        dc = [shape_defs(t["shapes"]) for t in trs]
+        canvas = Canvas(trs[0]["sheet_mm"], 1, a.width, hud=56)
+        frames = chain_frames(trs, [c for _, c in dc], tween=10, hold=4, settle=70, cut=30)
+        render("chain", frames, canvas, [x for x, _ in dc], [t["margin_mm"] for t in trs], a.fps, a.out, a.gif_width,
+               stock=[t.get("stock") for t in trs], show_free=a.free_rect != "off")
+        return
+    if not a.trace:
+        sys.exit("give a trace, or --chain traces")
+    tr = json.load(open(a.trace))
+    if not tr["frames"]:
+        sys.exit("trace has no frames")
+    show_free = a.free_rect == "on" or (a.free_rect is None and tr.get("objective") == "remnant")
+    defs, cent = shape_defs(tr["shapes"])
+    nsheets = max(f["sheets"] for f in tr["frames"])
+    canvas = Canvas(tr["sheet_mm"], nsheets, a.width, hud=56)
+    st = tr.get("stock")
     if a.only in (None, "search"):
-        render("search", search_frames(tr, cent, tween=12, hold=6, end_hold=60), canvas, defs, tr["margin_mm"], a.fps, a.out, a.gif_width)
+        render("search", search_frames(tr, cent, tween=12, hold=6, end_hold=60), canvas, defs, tr["margin_mm"], a.fps, a.out, a.gif_width, st, show_free)
     if a.only in (None, "build"):
-        render("build", build_frames(tr, cent, travel=14, stagger=max(1, round(240 / len(tr["frames"][-1]["items"]))), end_hold=60), canvas, defs, tr["margin_mm"], a.fps, a.out, a.gif_width)
+        render("build", build_frames(tr, cent, travel=14, stagger=max(1, round(240 / len(tr["frames"][-1]["items"]))), end_hold=60), canvas, defs, tr["margin_mm"], a.fps, a.out, a.gif_width, st, show_free)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,10 @@ pub struct Settings {
     pub angles: Vec<f64>,
     /// further rotations (N evenly spaced, 0 = none) the search may assign to individual parts
     pub part_angles: u32,
+    /// what to optimise once everything that fits is placed: strip length, or the reusable offcut left over
+    pub objective: nest::Objective,
+    /// edges to pack against: one, or several (each gets an equal share of the time; the best result wins)
+    pub fill: Vec<nest::Fill>,
     pub holes: bool,
     pub user_unit: Option<f64>,
     pub population: usize,
@@ -57,6 +61,8 @@ impl Default for Settings {
             tolerance: 0.25,
             angles: vec![0.0, 90.0, 180.0, 270.0],
             part_angles: 0,
+            objective: nest::Objective::Length,
+            fill: vec![nest::Fill::Top],
             holes: false,
             user_unit: None,
             population: 512,
@@ -120,7 +126,8 @@ pub fn prepare(specs: &[(String, usize)], s: &Settings, warn: &(dyn Fn(String) +
     if items.is_empty() {
         return Err("nothing to place".into());
     }
-    let pr = Problem::new(shapes, items, stock(s)?, s.margin, s.res)?;
+    let mut pr = Problem::with_fill(shapes, items, stock(s)?, s.margin, s.res, s.fill.first().copied().unwrap_or_default())?;
+    pr.objective = s.objective;
     let kcap = pr.max_sheets_for_keys();
     if kcap == 0 {
         return Err("sheet grid too large for 32-bit keys; raise the resolution (res)".into());
@@ -150,6 +157,65 @@ pub fn prepare(specs: &[(String, usize)], s: &Settings, warn: &(dyn Fn(String) +
     }
     let smax = (pr.score(&gshapes, &gkeys).1 as u32 + 1).min(kcap);
     Ok((pr, smax))
+}
+
+/// A result's rank across problems with different fill directions (their grids differ): unplaced area, sheets,
+/// then the objective in mm (strip length, or minus the largest free rectangle's area), then total reach.
+fn rank(pr: &Problem, best: &Best) -> (u64, u64, f64, u64) {
+    let last = (best.score.1 as u32).max(1) - 1;
+    let obj = match pr.objective {
+        nest::Objective::Length => sheet_reach(pr, best).last().copied().unwrap_or(0.0),
+        nest::Objective::Remnant => -free_rect(pr, best, last).0,
+    };
+    let unplaced = (best.score.0 as f64 * pr.res * pr.res) as u64;
+    (unplaced, best.score.1, obj, best.score.3)
+}
+
+/// Prepare and search once per fill direction in `s.fill`, splitting the time budget, and keep the best result.
+/// `on` sees every generation of every direction's search with its own problem; `improved` is set only when the
+/// result beats everything so far. `evaluated` and `elapsed` run on across directions.
+pub fn solve(
+    specs: &[(String, usize)],
+    s: &Settings,
+    warn: &(dyn Fn(String) + Sync),
+    stop: &std::sync::atomic::AtomicBool,
+    on: &mut dyn FnMut(&Problem, &nest::Progress, &str),
+) -> Result<(Problem, Best, String), String> {
+    let fills = if s.fill.is_empty() { vec![nest::Fill::Top] } else { s.fill.clone() };
+    let share = s.time / fills.len() as f64;
+    let mut best: Option<(Problem, Best, (u64, u64, f64, u64))> = None;
+    let (mut evaluated, mut engines, t0) = (0u64, vec![], std::time::Instant::now());
+    for (n, &fill) in fills.iter().enumerate() {
+        if n > 0 && stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let sd = Settings { fill: vec![fill], time: share, ..s.clone() };
+        let (pr, smax) = prepare(specs, &sd, warn)?;
+        let mut ev = evaluator(&pr, smax, &sd, &|m| warn(m));
+        let engine = ev.name();
+        let floor = best.as_ref().map(|b| b.2);
+        let mut top = floor;
+        let r = nest::search(&pr, ev.as_mut(), share, s.seed, stop, &mut |p| {
+            let rk = rank(&pr, p.best);
+            let better = p.improved && top.is_none_or(|t| rk < t);
+            if better {
+                top = Some(rk);
+            }
+            let q = nest::Progress { generation: p.generation, elapsed: t0.elapsed().as_secs_f64(), evaluated: evaluated + p.evaluated, best: p.best, improved: better };
+            on(&pr, &q, &engine);
+        });
+        drop(ev);
+        evaluated += r.evaluated;
+        engines.push(engine);
+        let rk = rank(&pr, &r);
+        if best.as_ref().is_none_or(|b| rk < b.2) {
+            best = Some((pr, r, rk));
+        }
+    }
+    let (pr, mut b, _) = best.ok_or("nothing to search")?;
+    b.evaluated = evaluated;
+    engines.dedup();
+    Ok((pr, b, engines.join(", ")))
 }
 
 pub fn evaluator<'a>(pr: &'a Problem, smax: u32, s: &Settings, warn: &dyn Fn(String)) -> Box<dyn Evaluator + 'a> {
@@ -271,12 +337,45 @@ pub fn export(pr: &Problem, best: &Best, out: &str, outline: bool) -> Result<Vec
             placed.iter().filter(|p| p.sheet as usize == k).map(|p| (&pr.shapes[p.shape as usize].part, p.matrix, p.label.clone())).collect();
         svg::write_sheet(&path, sw, sh, &its, drawing.as_deref()).map_err(|e| format!("{path}: {e}"))?;
         let used: f64 = placed.iter().filter(|p| p.sheet as usize == k).map(|p| pr.shapes[p.shape as usize].area).sum();
-        lines.push(format!("{path}: {} part(s), used to {:.1} of {sh:.1} mm, {:.0}% of the sheet area", its.len(), reach[k], 100.0 * used / pr.area));
-        let _ = write!(json, "{}\n  {{\"file\": {}, \"parts\": {}, \"used_height_mm\": {}, \"utilisation\": {}}}", if k > 0 { "," } else { "" }, json_str(&path), its.len(), reach[k], used / pr.area);
+        let (fa, fr) = free_rect(pr, best, k as u32);
+        let rem = format!("{out}/remnant-{}.json", k + 1);
+        std::fs::write(&rem, remnant(pr, &placed, k as u32, fr)).map_err(|e| format!("{rem}: {e}"))?;
+        lines.push(format!(
+            "{path}: {} part(s), used to {:.1} of {sh:.1} mm, {:.0}% of the sheet area; largest free rectangle {:.0} x {:.0} mm ({rem})",
+            its.len(), reach[k], 100.0 * used / pr.area, fr[2], fr[3]
+        ));
+        let _ = write!(
+            json,
+            "{}\n  {{\"file\": {}, \"parts\": {}, \"used_height_mm\": {}, \"utilisation\": {}, \"free_rect_mm\": [{:.2}, {:.2}, {:.2}, {:.2}], \"free_rect_area_mm2\": {:.0}, \"remnant\": {}}}",
+            if k > 0 { "," } else { "" }, json_str(&path), its.len(), reach[k], used / pr.area, fr[0], fr[1], fr[2], fr[3], fa, json_str(&rem)
+        );
     }
     json.push_str("\n ]\n}\n");
     std::fs::write(format!("{out}/placements.json"), json).map_err(|e| e.to_string())?;
     Ok(lines)
+}
+
+/// Largest free rectangle on one sheet of a result: (area mm^2, [x, y, width, height] mm).
+pub fn free_rect(pr: &Problem, best: &Best, sheet: u32) -> (f64, [f64; 4]) {
+    let shapes: Vec<u32> = best.perm.iter().map(|&i| pr.items[i as usize]).collect();
+    pr.free_rect(&shapes, &best.keys, sheet)
+}
+
+/// What is left of a sheet once its parts are cut, as stock JSON for `--sheet-json`: the sheet's stock plus
+/// every placed part's outline as an exclusion (closed contours filled, open ones as lines).
+pub fn remnant(pr: &Problem, placed: &[Placed], sheet: u32, free: [f64; 4]) -> String {
+    let mut st = pr.stock.clone();
+    st.rect = false;
+    for p in placed.iter().filter(|p| p.sheet == sheet) {
+        for (poly, closed) in pr.shapes[p.shape as usize].part.polylines(0.05) {
+            let q: Vec<svg::P> = crate::geom::rdp(&poly, 0.02).into_iter().map(|v| svg::apply(&p.matrix, v)).collect();
+            st.exclusions.push((q, closed));
+        }
+    }
+    format!(
+        "{{\"sheet_mm\": [{}, {}], \"free_rect_mm\": [{:.2}, {:.2}, {:.2}, {:.2}],\n \"stock\": {}}}\n",
+        pr.sheet.0, pr.sheet.1, free[0], free[1], free[2], free[3], st.json()
+    )
 }
 
 /// Full-resolution check of a result; Err describes what failed.
@@ -297,7 +396,8 @@ pub struct Trace {
 impl Trace {
     pub fn new(pr: &Problem) -> Trace {
         let mut out = String::new();
-        let _ = write!(out, "{{\n \"sheet_mm\": [{}, {}], \"margin_mm\": {},\n \"shapes\": [", pr.sheet.0, pr.sheet.1, pr.margin);
+        let _ = write!(out, "{{\n \"sheet_mm\": [{}, {}], \"margin_mm\": {},", pr.sheet.0, pr.sheet.1, pr.margin);
+        let _ = write!(out, "\n \"objective\": \"{}\",\n \"stock\": {},\n \"shapes\": [", if pr.objective == nest::Objective::Remnant { "remnant" } else { "length" }, pr.stock.json());
         for (i, s) in pr.shapes.iter().enumerate() {
             let polys: Vec<String> = s
                 .part
@@ -321,11 +421,14 @@ impl Trace {
             .iter()
             .map(|q| format!("{{\"shape\": {}, \"sheet\": {}, \"step\": {}, \"matrix\": {}}}", q.shape, q.sheet, q.step, json_m(&q.matrix)))
             .collect();
+        let last = (p.best.score.1 as u32).max(1) - 1;
+        let (fa, fr) = free_rect(pr, p.best, last);
         let _ = write!(
             self.out,
-            "{}\n  {{\"t\": {:.4}, \"generation\": {}, \"evaluated\": {}, \"sheets\": {}, \"reach_mm\": {:.2}, \"items\": [{}]}}",
+            "{}\n  {{\"t\": {:.4}, \"generation\": {}, \"evaluated\": {}, \"sheets\": {}, \"reach_mm\": {:.2}, \"free_rect_mm\": [{:.2}, {:.2}, {:.2}, {:.2}], \"free_rect_area_mm2\": {:.0}, \"unplaced\": {}, \"items\": [{}]}}",
             if first { "" } else { "," },
-            p.elapsed, p.generation, p.evaluated, p.best.score.1, sheet_reach(pr, p.best).last().copied().unwrap_or(0.0), items.join(", ")
+            p.elapsed, p.generation, p.evaluated, p.best.score.1, sheet_reach(pr, p.best).last().copied().unwrap_or(0.0),
+            fr[0], fr[1], fr[2], fr[3], fa, unplaced(pr, p.best).len(), items.join(", ")
         );
     }
 

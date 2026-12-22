@@ -52,6 +52,14 @@ struct Args {
     /// Explicit comma-separated rotation angles in degrees (overrides --rotations)
     #[arg(long)]
     angles: Option<String>,
+    /// What to optimise once everything that fits is placed: `length` (shortest strip) or `remnant` (leave the
+    /// largest free rectangle on the last sheet, for reuse; pass remnant-N.json back with --sheet-json)
+    #[arg(long, default_value = "length")]
+    objective: String,
+    /// Edge to pack parts against: top, left, bottom, right, or auto (try all four, a quarter of the time each,
+    /// keep the best). Default: top, or auto with --objective remnant
+    #[arg(long, value_name = "EDGE")]
+    fill_from: Option<String>,
     /// Also let the search give individual parts any of N evenly spaced angles (e.g. 72 = 5° steps; 0 = off)
     #[arg(long, default_value_t = 0, value_name = "N")]
     part_angles: u32,
@@ -164,6 +172,19 @@ fn run(a: Args) -> Result<(), String> {
             None => job::evenly_spaced(a.rotations),
         },
         part_angles: a.part_angles,
+        fill: match a.fill_from.as_deref().unwrap_or(if a.objective == "remnant" { "auto" } else { "top" }) {
+            "top" => vec![nest::Fill::Top],
+            "left" => vec![nest::Fill::Left],
+            "bottom" => vec![nest::Fill::Bottom],
+            "right" => vec![nest::Fill::Right],
+            "auto" => nest::Fill::ALL.to_vec(),
+            f => return Err(format!("--fill-from must be top, left, bottom, right or auto, not {f}")),
+        },
+        objective: match a.objective.as_str() {
+            "length" => nest::Objective::Length,
+            "remnant" => nest::Objective::Remnant,
+            o => return Err(format!("--objective must be length or remnant, not {o}")),
+        },
         holes: a.holes,
         user_unit: a.user_unit,
         population: a.population,
@@ -230,14 +251,10 @@ fn run(a: Args) -> Result<(), String> {
         return Ok(());
     }
     let rule = if a.centre { fafnest::tree::Anchor::Centre } else { fafnest::tree::Anchor::Bottom };
-    let mut ev: Box<dyn nest::Evaluator> = if a.tree { Box::new(fafnest::tree::TreeCpu::new(&pr, smax, rule)) } else { job::evaluator(&pr, smax, &s, &warn) };
     if a.verify_gpu {
+        let mut ev = job::evaluator(&pr, smax, &s, &warn);
         let mut rng = nest::Rng::new(a.seed + 7);
-        let orders: Vec<Vec<u32>> = (0..ev.capacity().min(64))
-            .map(|_| {
-                random_order(&pr, &mut rng)
-            })
-            .collect();
+        let orders: Vec<Vec<u32>> = (0..ev.capacity().min(64)).map(|_| random_order(&pr, &mut rng)).collect();
         let g = ev.eval(&orders);
         let c: Vec<Vec<u32>> = orders.par_iter().map(|o| nest::eval_one(&pr, o, smax)).collect();
         let same = g.iter().zip(&c).filter(|(x, y)| x == y).count();
@@ -249,27 +266,46 @@ fn run(a: Args) -> Result<(), String> {
 
     let mut trace = a.trace.as_ref().map(|_| job::Trace::new(&pr));
     let stop = AtomicBool::new(false);
-    let best = nest::search(&pr, ev.as_mut(), s.time, s.seed, &stop, &mut |p| {
-        if p.improved {
-            let sc = p.best.score;
-            let left = p.best.keys.iter().filter(|&&k| k == nest::NONE).count();
-            say!(
-                "gen {} ({:.2}s, {} nests): {} sheet(s), last sheet used to {:.1} mm{}",
-                p.generation,
-                p.elapsed,
-                p.evaluated,
-                sc.1,
-                sc.2 as f64 * pr.res + pr.origin[1],
-                if left > 0 { format!(", {left} cop{} unplaced", if left == 1 { "y" } else { "ies" }) } else { String::new() }
-            );
-            if let Some(t) = trace.as_mut() {
-                t.record(&pr, p);
-            }
+    let multi = s.fill.len() > 1;
+    let mut report = |pr: &nest::Problem, p: &nest::Progress, _engine: &str| {
+        if !p.improved {
+            return;
         }
-    });
+        let sc = p.best.score;
+        let left = p.best.keys.iter().filter(|&&k| k == nest::NONE).count();
+        let reach = job::sheet_reach(pr, p.best).last().copied().unwrap_or(0.0);
+        let free = if pr.objective == nest::Objective::Remnant {
+            let r = job::free_rect(pr, p.best, (sc.1 as u32).max(1) - 1).1;
+            format!(", largest free rectangle {:.0} x {:.0} mm", r[2], r[3])
+        } else {
+            String::new()
+        };
+        let dir = if multi || pr.fill != nest::Fill::Top { format!(" [fill from {}]", pr.fill.name()) } else { String::new() };
+        say!(
+            "gen {} ({:.2}s, {} nests){dir}: {} sheet(s), last sheet used to {:.1} mm{free}{}",
+            p.generation,
+            p.elapsed,
+            p.evaluated,
+            sc.1,
+            reach,
+            if left > 0 { format!(", {left} cop{} unplaced", if left == 1 { "y" } else { "ies" }) } else { String::new() }
+        );
+        if let Some(t) = trace.as_mut() {
+            t.record(pr, p);
+        }
+    };
+    let (pr, best, engine) = if a.tree {
+        let mut ev = fafnest::tree::TreeCpu::new(&pr, smax, rule);
+        let name = nest::Evaluator::name(&ev);
+        let best = nest::search(&pr, &mut ev, s.time, s.seed, &stop, &mut |p| report(&pr, p, &name));
+        drop(ev);
+        (pr, best, name)
+    } else {
+        drop(pr);
+        job::solve(&specs, &s, &warn, &stop, &mut report)?
+    };
     let secs = t0.elapsed().as_secs_f64();
-    say!("{} nests ({:.0} nests/s) on {}", best.evaluated, best.evaluated as f64 / secs.max(1e-9), ev.name());
-    drop(ev);
+    say!("{} nests ({:.0} nests/s) on {}", best.evaluated, best.evaluated as f64 / secs.max(1e-9), engine);
     if let (Some(t), Some(path)) = (trace, &a.trace) {
         t.finish(path)?;
         say!("trace: {path}");

@@ -98,6 +98,17 @@ impl Stock {
         Ok(())
     }
 
+    /// The stock moved by `m` (a rotation by a multiple of 90 degrees plus a shift) into a frame of the given size.
+    pub fn transformed(&self, m: &svg::M3, size: (f64, f64)) -> Stock {
+        let f = |p: &Vec<P>| p.iter().map(|q| svg::apply(m, *q)).collect::<Vec<P>>();
+        let mut outline = f(&self.outline);
+        if self.rect {
+            // keep the corner order `violation` expects of a rectangle: (0, 0), (w, 0), (w, h), (0, h)
+            outline = vec![[0.0, 0.0], [size.0, 0.0], [size.0, size.1], [0.0, size.1]];
+        }
+        Stock { size, outline, rect: self.rect, exclusions: self.exclusions.iter().map(|(p, c)| (f(p), *c)).collect() }
+    }
+
     /// True if some grid cells may be blocked before any part is placed.
     pub fn irregular(&self) -> bool {
         !self.rect || !self.exclusions.is_empty()
@@ -201,25 +212,58 @@ impl Stock {
             v
         };
         let part_segs: Vec<(P, P)> = polys.iter().flat_map(|(p, c)| segs(p, *c)).collect();
+        // part segments bucketed on a grid, so a boundary segment is only measured against the part segments
+        // within `margin` of it (farther ones cannot raise the violation above zero)
+        let cell = (margin.max(0.5) * 2.0).max(((hi[0] - lo[0]).max(hi[1] - lo[1])) / 256.0);
+        let (gw, gh) = (((hi[0] - lo[0]) / cell) as usize + 1, ((hi[1] - lo[1]) / cell) as usize + 1);
+        let cl = |v: f64, o: f64, n: usize| (((v - o) / cell).floor().max(0.0) as usize).min(n - 1);
+        let mut grid: Vec<Vec<u32>> = vec![vec![]; gw * gh];
+        for (i, (a, b)) in part_segs.iter().enumerate() {
+            for gy in cl(a[1].min(b[1]), lo[1], gh)..=cl(a[1].max(b[1]), lo[1], gh) {
+                for gx in cl(a[0].min(b[0]), lo[0], gw)..=cl(a[0].max(b[0]), lo[0], gw) {
+                    grid[gy * gw + gx].push(i as u32);
+                }
+            }
+        }
+        let mut seen = vec![0u32; part_segs.len()];
+        let mut stamp = 0u32;
         // margin minus the distance to a boundary, over the boundary segments near the part
-        let clearance = |b: Vec<(P, P)>| {
+        let mut clearance = |b: Vec<(P, P)>| {
             let mut v = f64::NEG_INFINITY;
             for (c, d) in b {
                 if c[0].min(d[0]) > hi[0] + margin || c[0].max(d[0]) < lo[0] - margin || c[1].min(d[1]) > hi[1] + margin || c[1].max(d[1]) < lo[1] - margin {
                     continue;
                 }
-                for &(a, b) in &part_segs {
-                    v = v.max(margin - geom::seg_dist(a, b, c, d));
+                stamp += 1;
+                for gy in cl(c[1].min(d[1]) - margin, lo[1], gh)..=cl(c[1].max(d[1]) + margin, lo[1], gh) {
+                    for gx in cl(c[0].min(d[0]) - margin, lo[0], gw)..=cl(c[0].max(d[0]) + margin, lo[0], gw) {
+                        for &i in &grid[gy * gw + gx] {
+                            if seen[i as usize] == stamp {
+                                continue;
+                            }
+                            seen[i as usize] = stamp;
+                            let (a, b) = part_segs[i as usize];
+                            v = v.max(margin - geom::seg_dist(a, b, c, d));
+                        }
+                    }
                 }
             }
             v
+        };
+        let near = |p: &[P]| {
+            let (mut l, mut h) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for q in p {
+                l = [l[0].min(q[0]), l[1].min(q[1])];
+                h = [h[0].max(q[0]), h[1].max(q[1])];
+            }
+            !(l[0] > hi[0] + margin || h[0] < lo[0] - margin || l[1] > hi[1] + margin || h[1] < lo[1] - margin)
         };
         if self.rect {
             worst = worst.max((margin - lo[0]).max(margin - lo[1]).max(hi[0] - (sw - margin)).max(hi[1] - (sh - margin)));
         } else {
             worst = worst.max(clearance(segs(&self.outline, true)));
         }
-        for (p, c) in &self.exclusions {
+        for (p, c) in self.exclusions.iter().filter(|(p, _)| near(p)) {
             worst = worst.max(clearance(segs(p, *c)));
         }
         // sidedness: clear of every boundary, the part could still be wholly outside the outline, wholly inside an
