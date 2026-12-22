@@ -17,7 +17,7 @@ fn main() -> eframe::Result<()> {
     // optional: files to preload (`part.svg[:N]`), `--autorun` to start nesting immediately
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut app = App::default();
-    const VALUED: &[&str] = &["--width", "--height", "--spacing", "--time", "--screenshot", "--sheet-svg", "--sheet-json", "--exclude", "--sheets"];
+    const VALUED: &[&str] = &["--width", "--height", "--spacing", "--time", "--screenshot", "--sheet-svg", "--sheet-json", "--exclude", "--sheets", "--objective"];
     let positional = args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && (*i == 0 || !VALUED.contains(&args[i - 1].as_str())));
     for (_, a) in positional {
         if let Ok((path, copies)) = job::parse_part(a) {
@@ -38,6 +38,10 @@ fn main() -> eframe::Result<()> {
     app.s.sheet_json = val("--sheet-json");
     app.s.exclude = args.windows(2).filter(|w| w[0] == "--exclude").map(|w| w[1].clone()).collect();
     app.s.max_sheets = val("--sheets").and_then(|v| v.parse().ok());
+    if val("--objective").as_deref() == Some("remnant") {
+        app.s.objective = nest::Objective::Remnant;
+        app.s.fill = nest::Fill::ALL.to_vec();
+    }
     app.autorun = args.iter().any(|a| a == "--autorun");
     // hidden: --screenshot out.ppm captures the window once the run finishes, then quits
     app.screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).cloned();
@@ -81,6 +85,8 @@ struct Live {
     sheet: (f64, f64),
     margin: f64,
     stock: Option<Arc<StockArt>>,
+    /// largest free rectangle on the last sheet (x, y, w, h mm)
+    free: Option<[f64; 4]>,
     placed: Vec<Placed>,
     sheets: u64,
     reach: f64,
@@ -169,8 +175,38 @@ fn spawn(specs: Vec<(String, usize)>, s: Settings, live: Arc<Mutex<Live>>, stop:
             *l = Live { running: true, status: "preparing parts...".into(), ..Live::default() };
         });
         let warns = Mutex::new(vec![]);
-        let res = job::prepare(&specs, &s, &|m| warns.lock().unwrap().push(m));
-        let (pr, smax) = match res {
+        let art_of = |pr: &Problem| -> Vec<ShapeArt> {
+            pr.shapes
+                .iter()
+                .map(|sh| {
+                    let lines: Vec<(Vec<P>, bool)> = sh.part.polylines(0.1).into_iter().map(|(p, c)| (fafnest::geom::rdp(&p, 0.05), c)).collect();
+                    ShapeArt { tris: triangulate(&lines), lines, label: sh.label.clone() }
+                })
+                .collect()
+        };
+        let res = job::solve(&specs, &s, &|m| warns.lock().unwrap().push(m), &stop, &mut |pr, p, engine| {
+            let mut l = live.lock().unwrap();
+            if l.art.is_empty() {
+                l.art = art_of(pr);
+                l.sheet = pr.sheet;
+                l.margin = pr.margin;
+                l.stock = Some(Arc::new(StockArt::new(&pr.stock)));
+            }
+            l.status = format!("{} part(s), {} to place, grid {}x{}, packing against the {} edge", pr.shapes.len(), pr.items.len(), pr.w, pr.h, pr.fill.name());
+            if let Some(w) = warns.lock().unwrap().first() {
+                l.status = format!("{}  (warning: {w})", l.status);
+            }
+            l.evaluated = p.evaluated;
+            l.elapsed = p.elapsed;
+            l.engine = engine.to_string();
+            if p.improved {
+                l.placed = job::placements(pr, p.best);
+                l.sheets = p.best.score.1;
+                l.reach = job::sheet_reach(pr, p.best).last().copied().unwrap_or(0.0);
+                l.free = Some(job::free_rect(pr, p.best, (p.best.score.1 as u32).max(1) - 1).1);
+            }
+        });
+        let (pr, best, _) = match res {
             Ok(v) => v,
             Err(e) => {
                 set(&|l| {
@@ -180,39 +216,6 @@ fn spawn(specs: Vec<(String, usize)>, s: Settings, live: Arc<Mutex<Live>>, stop:
                 return;
             }
         };
-        let art: Vec<ShapeArt> = pr
-            .shapes
-            .iter()
-            .map(|sh| {
-                let lines: Vec<(Vec<P>, bool)> = sh.part.polylines(0.1).into_iter().map(|(p, c)| (fafnest::geom::rdp(&p, 0.05), c)).collect();
-                ShapeArt { tris: triangulate(&lines), lines, label: sh.label.clone() }
-            })
-            .collect();
-        {
-            let mut l = live.lock().unwrap();
-            l.art = art;
-            l.sheet = pr.sheet;
-            l.margin = pr.margin;
-            l.stock = Some(Arc::new(StockArt::new(&pr.stock)));
-            l.status = format!("{} part(s), {} to place, grid {}x{}", pr.shapes.len(), pr.items.len(), pr.w, pr.h);
-            if let Some(w) = warns.lock().unwrap().first() {
-                l.status = format!("{}  (warning: {w})", l.status);
-            }
-        }
-        let mut ev = job::evaluator(&pr, smax, &s, &|m| warns.lock().unwrap().push(m));
-        let engine = ev.name();
-        let best = nest::search(&pr, ev.as_mut(), s.time, s.seed, &stop, &mut |p| {
-            let mut l = live.lock().unwrap();
-            l.evaluated = p.evaluated;
-            l.elapsed = p.elapsed;
-            l.engine = engine.clone();
-            if p.improved {
-                l.placed = job::placements(&pr, p.best);
-                l.sheets = p.best.score.1;
-                l.reach = job::sheet_reach(&pr, p.best).last().copied().unwrap_or(0.0);
-            }
-        });
-        drop(ev);
         let mut l = live.lock().unwrap();
         l.running = false;
         let missing = job::unplaced(&pr, &best);
@@ -382,6 +385,26 @@ impl App {
             ui.label("time budget");
             ui.add(egui::DragValue::new(&mut self.s.time).range(1.0..=3600.0).suffix(" s"));
         });
+        egui::ComboBox::from_label("optimise")
+            .selected_text(if self.s.objective == nest::Objective::Remnant { "reusable offcut" } else { "shortest strip" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.s.objective, nest::Objective::Length, "shortest strip");
+                ui.selectable_value(&mut self.s.objective, nest::Objective::Remnant, "reusable offcut")
+                    .on_hover_text("leave the largest free rectangle on the last sheet; export writes remnant-N.json to nest into next time");
+            });
+        let fill_label = |f: &[nest::Fill]| if f.len() > 1 { "any (best of 4)".to_string() } else { f.first().map_or("top", |x| x.name()).to_string() };
+        egui::ComboBox::from_label("pack against")
+            .selected_text(fill_label(&self.s.fill))
+            .show_ui(ui, |ui| {
+                for f in nest::Fill::ALL {
+                    if ui.selectable_label(self.s.fill == [f], f.name()).clicked() {
+                        self.s.fill = vec![f];
+                    }
+                }
+                if ui.selectable_label(self.s.fill.len() > 1, "any (best of 4)").clicked() {
+                    self.s.fill = nest::Fill::ALL.to_vec();
+                }
+            });
         ui.checkbox(&mut self.s.holes, "nest inside holes");
         egui::ComboBox::from_label("engine")
             .selected_text(match self.s.mode {
@@ -509,6 +532,14 @@ impl App {
                 painter.add(if *closed { egui::Shape::closed_line(v, Stroke::new(1.0, c)) } else { egui::Shape::line(v, Stroke::new(1.0, c)) });
             }
             let _ = &art.label;
+        }
+        if let (Some(r), true) = (l.free, self.s.objective == nest::Objective::Remnant) {
+            let o = origin(n - 1);
+            let rect = Rect::from_min_size(Pos2::new(o.x + r[0] as f32 * scale, o.y + r[1] as f32 * scale), Vec2::new(r[2] as f32 * scale, r[3] as f32 * scale));
+            let green = Color32::from_rgb(90, 200, 120);
+            painter.rect_filled(rect, 0.0, green.gamma_multiply(0.12));
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.5, green), egui::StrokeKind::Inside);
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, format!("free {:.0} x {:.0} mm", r[2], r[3]), egui::FontId::proportional(14.0), green);
         }
     }
 }

@@ -70,6 +70,41 @@ and exclusions (`stock.outline_mm`, `stock.exclude_mm`), and `--outline` draws t
 y down; `exclude_mm` are polygons, optional `lines_mm` open polylines, optional `size_mm` the sheet extent). A
 `placements.json` from an earlier run is accepted as well, so a stock can be reused as written.
 
+![a lamp kit and odds and ends on a plywood offcut](media/offcut-build.gif)
+
+*One lamp kit plus a batch of small parts on an irregular plywood offcut with two knot holes and a corner
+already cut away (`examples/stock/plywood-offcut.svg`), assembled in placement order.*
+
+### Reusing what is left (cut stock)
+
+Every run also writes `remnant-N.json` per sheet: the sheet's stock with each placed part's outline added as an
+exclusion. Pass it back with `--sheet-json` and the next job nests into what the cutter left:
+
+```sh
+fafnest examples/lamp/*.svg --sheet-svg examples/stock/plywood-offcut.svg --sheets 1 --objective remnant -o job1
+fafnest examples/parts/gear.svg:3 examples/parts/ring.svg:2 --sheet-json job1/remnant-1.json --sheets 1 --objective remnant -o job2
+```
+
+`--objective remnant` changes what the search optimises once everything that fits is placed: instead of the
+shortest strip, it keeps the **largest free axis-aligned rectangle** on the last sheet as big as possible
+(measured on 2 mm cells, at least `spacing` from every part and `margin` from the stock edges, holes and earlier
+cuts). A rectangle rather than the free area, because a usable offcut is one you can cut a part out of; a long
+sliver around the parts counts for nothing. It also turns on `--fill-from auto`: the engine always packs parts
+against one edge, and `auto` runs the search against each of the four edges in turn (a quarter of the time each,
+the stock rotated, never mirrored) and keeps the result with the biggest rectangle. `placements.json` reports
+the rectangle per sheet (`free_rect_mm`, `free_rect_area_mm2`).
+
+![four jobs reusing one offcut](media/offcut-reuse-chain.gif)
+
+*Four jobs on one offcut, each nested into the previous job's remnant with `--objective remnant`: the lamp kit,
+gears and rings, tabs/stars/crescents, then as many tabs as still fit. The dashed rectangle is the largest free
+one after each job.*
+
+How much it helps depends on the stock. On a rectangle, top-down packing already leaves a full-width band, and
+both objectives fit the same five lamp kits in five successive jobs on a 48 × 24 in sheet. On the offcut above,
+after the second job the remnant objective leaves a 201 × 168 mm rectangle (338 cm²) where shortest-strip
+leaves a 594 × 48 mm strip (285 cm²).
+
 Each input SVG is one rigid part; `part.svg:N` places N copies. Output: `sheet-1.svg`, `sheet-2.svg`, ... plus
 `placements.json` (part, copy, sheet, rotation, and the 2×3 matrix applied to it, in mm). Units come from the
 SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--user-unit`).
@@ -86,6 +121,8 @@ SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--use
 | `--res` | 0.5 mm | raster cell; smaller packs tighter and runs slower |
 | `--tolerance` | 0.25 mm | decimation tolerance of the nesting proxy |
 | `--rotations N` / `--angles a,b,..` | 4 | rotations to try |
+| `--objective length\|remnant` | length | shortest strip, or the largest free rectangle left over (for reuse; Rust only) |
+| `--fill-from EDGE` | top (auto with remnant) | edge to pack against: top, left, bottom, right, or auto (best of four; Rust only) |
 | `--part-angles N` | 0 (off) | let the search give individual parts any of N evenly spaced angles (Rust only) |
 | `--holes` | off | let small parts nest inside other parts' holes |
 | `--time` | 10 s | search budget |
@@ -157,7 +194,12 @@ python3 tools/animate.py trace.json -o media/lamp      # needs rsvg-convert and 
 ```
 
 writes `lamp-search.mp4/.gif` (the best nest morphing between improvements, with the real search clock) and
-`lamp-build.mp4/.gif` (the final nest assembled in placement order).
+`lamp-build.mp4/.gif` (the final nest assembled in placement order). Sheets of any shape are drawn with their
+holes and earlier cuts. For stock reuse, record a trace per job and chain them:
+
+```sh
+python3 tools/animate.py --chain job1/trace.json job2/trace.json job3/trace.json -o media/reuse   # reuse-chain.mp4/.gif
+```
 
 ![GUI](media/gui.png)
 
