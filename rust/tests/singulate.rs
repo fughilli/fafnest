@@ -64,6 +64,12 @@ fn skeleton_falls_apart_and_the_remnant_stays_whole() {
         }
     }
 
+    // the reported pieces are the physical ones: every loose piece is traced, and none is bigger than reported
+    assert_eq!(s.scrap.len(), s.pieces, "traced {} loose pieces, reported {}", s.scrap.len(), s.pieces);
+    let diam = |r: &[[f64; 2]]| r.iter().flat_map(|a| r.iter().map(move |b| (a[0] - b[0]).hypot(a[1] - b[1]))).fold(0.0, f64::max);
+    let big = s.scrap.iter().filter(|r| diam(r) > p.scrap_max + 1.0).count();
+    assert!(big <= s.oversize + s.unresolved, "{big} loose pieces over scrap_max, {} reported", s.oversize + s.unresolved);
+
     // the remnant comes out as one piece holding the whole free rectangle
     let r = s.remnant.as_ref().expect("a remnant");
     for q in [[keep[0] + 1.0, keep[1] + 1.0], [keep[0] + keep[2] - 1.0, keep[1] + keep[3] - 1.0], [keep[0] + 1.0, keep[1] + keep[3] - 1.0]] {

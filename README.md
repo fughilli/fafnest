@@ -112,23 +112,33 @@ tangled piece and has to be picked apart. `--singulate` adds short relief cuts (
 that, once everything is cut, it drops out as small pieces instead:
 
 ```sh
-fafnest examples/lamp/*.svg --sheet-svg examples/stock/plywood-offcut.svg --sheets 1 --objective remnant --singulate -o job
+fafnest examples/lamp/*.svg examples/parts/gear.svg:3 examples/parts/ring.svg:2 --sheet-svg examples/stock/plywood-offcut.svg \
+    --sheets 1 --objective remnant --singulate -o job
 ```
+
+![singulation: relief chords, then the skeleton drops out and the remnant stays](media/offcut-singulate.gif)
+
+*The nest; the relief chords in cutting order; the skeleton dropping out as scrap; the remnant kept for reuse.*
 
 - Chords are placed at the skeleton's corners and **inflection points** (notch mouths, the necks between curves),
   then wherever else a piece is still too big. Each runs straight across a web of skeleton, part edge to part edge
   or out past the stock edge, and is never longer than `--chord-max`. Chords never cross a part or each other.
-- It **works with the remnant**: the largest free rectangle and the wide, open regions of skeleton around it
-  (anything a disc of `--keep-radius` fits through) are kept for reuse and never chorded. The remnant outline in
-  `remnant-N.json` becomes that one piece, so the next job nests into what you actually kept.
-- Then it removes every chord it can: a chord stays only if, without it, a piece would be wider than
-  `--scrap-max` or would wrap round a part (more than `--hook` of its convex hull covered by parts).
+- It **works with the remnant**: the largest free rectangle and the open skeleton joined to it (anything a disc
+  of `--keep-radius` fits through) are kept for reuse and never chorded. With no free rectangle, the largest such
+  open region is kept. Only that one region is kept: any other open region would come loose as a big piece hooked
+  round parts, so it is chorded like the rest. The remnant outline in `remnant-N.json` becomes the kept piece, so
+  the next job nests into what you actually kept.
+- Then it removes every chord it can: a chord stays only if, without it, the pieces its cut line touches would
+  join into one wider than `--scrap-max` or wrapped round a part (more than `--hook` of its convex hull covered by
+  parts).
 - The chords go in the sheet SVG as a separate green group (`id="singulation"`), in a short travel order. **Cut
   them after the parts.** `placements.json` reports them per sheet (`singulation`: chords, length, number and size
-  of the scrap pieces, and any piece still hooked round a part, with its position).
+  of the scrap pieces, and any piece still hooked round a part, with its position; `remnant_mm` and `scrap_mm` give
+  the outline of the kept piece and of every piece that comes loose).
 
-On the offcut example above, 204 chords (1.7 m of cutting) split the skeleton into 274 pieces at most 60 mm
-across, with the 970 cm² remnant left whole. `rust/examples/singulate_nest.rs` (from `rust/`: `cargo run --release --example
+In the animation, 227 chords (1.9 m of cutting) split the skeleton into 199 pieces, with the 932 cm² remnant
+left whole. Three loose pieces are up to 94 mm across, where the gap to the next part is wider than `--chord-max`;
+they are reported, and none is hooked. `rust/examples/singulate_nest.rs` (from `rust/`: `cargo run --release --example
 singulate_nest -- job/placements.json`) singulates a nest that already exists.
 
 Each input SVG is one rigid part; `part.svg:N` places N copies. Output: `sheet-1.svg`, `sheet-2.svg`, ... plus
@@ -229,6 +239,13 @@ holes and earlier cuts. For stock reuse, record a trace per job and chain them:
 
 ```sh
 python3 tools/animate.py --chain job1/trace.json job2/trace.json job3/trace.json -o media/reuse   # reuse-chain.mp4/.gif
+```
+
+For singulation, record a trace of a `--singulate` run and pass its `placements.json`:
+
+```sh
+fafnest ... --singulate --trace trace.json -o job
+python3 tools/animate.py trace.json --singulation job/placements.json -o media/offcut   # offcut-singulate.mp4/.gif
 ```
 
 ![GUI](media/gui.png)

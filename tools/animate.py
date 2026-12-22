@@ -10,6 +10,11 @@ search: the best nest so far, morphing between successive improvements (parts gl
 build:  the final nest assembled in placement order, each part sliding in against the packing direction.
 chain:  stock reuse: several jobs, each nested into what the one before left (its remnant-N.json); every job
         searches, settles, shows the largest free rectangle, and is cut out of the stock before the next.
+singulate: with --singulation placements.json (from a --singulate run): the final nest, the relief chords
+        cut in travel order, then the skeleton dropping out as scrap while the remnant kept for reuse stays.
+
+    fafnest parts/*.svg --sheet-svg offcut.svg --objective remnant --singulate --trace trace.json -o job
+    python3 tools/animate.py trace.json --singulation job/placements.json -o media/offcut   # offcut-singulate.mp4/.gif
 
 Sheets of any shape are drawn from the trace's stock (outline, holes, exclusions, earlier cuts). With
 --objective remnant the largest free rectangle is shown too (--free-rect forces it on or off).
@@ -27,6 +32,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 BG, SHEET, MARGIN_LINE, TEXT = "#16181d", "#262a33", "#3a404c", "#c9d1d9"
+CHORD, SCRAP, SCRAP_LINE = "#ff8a3d", "#3d4456", "#6b748c"
 CUT, CUT_LINE, FREE = "#121317", "#4a3a33", "#5ac878"
 
 
@@ -245,6 +251,78 @@ def chain_frames(traces, cents, tween, hold, settle, cut):
     return out
 
 
+def singulate_frames(tr, cent, sing, hold=30, draw=90, split=20, drop=75, settle=90):
+    """The final nest; the chords cut one after another (travel order); the scrap pieces show, then drop out of
+    the sheet in a sweep, leaving the parts and the remnant kept for reuse."""
+    f = tr["frames"][-1]
+    items = [(it["sheet"], it["shape"], it["matrix"]) for it in f["items"]]
+    chords, scrap, rem = sing["chords_mm"], sing.get("scrap_mm") or [], sing.get("remnant_mm")
+    if not scrap:
+        sys.exit("placements.json has no scrap outlines: rerun with a fafnest that writes singulation.scrap_mm")
+    cen = [(sum(q[0] for q in r) / len(r), sum(q[1] for q in r) / len(r)) for r in scrap]
+    W, H = tr["sheet_mm"]
+    rot = H > W   # landscape frame: the sweep runs along the sheet's long side
+    key = [c[1] if rot else c[0] for c in cen]
+    lo, hi = min(key), max(key)
+    delay = [0.75 * (k - lo) / max(hi - lo, 1e-9) for k in key]
+    n = len(chords)
+    total = sing["length_mm"]
+    lens = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in chords]
+    rem_area = sing.get("remnant_area_mm2", 0) / 100
+
+    def chord_svg(upto, op=1.0):
+        out = []
+        for i, (a, b) in enumerate(chords):
+            t = min(1.0, max(0.0, upto - i))
+            if t <= 0:
+                break
+            ex, ey = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+            out.append("M%.2f,%.2f L%.2f,%.2f" % (a[0], a[1], ex, ey))
+        return '<path d="%s" fill="none" stroke="%s" stroke-width="1.1" stroke-linecap="round" opacity="%.3f"/>' % (" ".join(out), CHORD, op) if out else ""
+
+    def rem_svg(op):
+        if not rem or op <= 0:
+            return ""
+        xs, ys = zip(*rem)
+        fs = max(8.0, min(max(xs) - min(xs), max(ys) - min(ys)) * 0.09)
+        return ('<g opacity="%.3f"><path d="%s" fill="%s" fill-opacity="0.13" stroke="%s" stroke-width="1" stroke-dasharray="5 3"/>'
+                '<text x="%.2f" y="%.2f" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="%.1f" fill="%s">kept for reuse: %.0f cm²</text></g>'
+                % (op, path_d(rem, True), FREE, FREE, (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2 + fs * 0.35, fs, FREE, rem_area))
+
+    out = []
+    for _ in range(hold):
+        out.append((items, "fafnest  ·  %d parts nested  ·  the skeleton around them hooks into the notches" % len(items), None, ""))
+    for k in range(draw):
+        upto = (k + 1) / draw * (n + 1)
+        done = sum(lens[: int(min(upto, n))])
+        out.append((items, "singulation  ·  %d / %d relief chords  ·  %.0f mm of cutting" % (min(int(upto), n), n, done), None, chord_svg(upto)))
+    for k in range(split):
+        t = ease((k + 1) / split)
+        pcs = "".join('<path d="%s" fill="%s" fill-opacity="%.3f" stroke="%s" stroke-opacity="%.3f" stroke-width="0.4"/>' % (
+            path_d(r, True), SCRAP, t, SCRAP_LINE, t) for r in scrap)
+        out.append((items, "singulation  ·  the skeleton is now %d separate pieces, none over %.0f mm" % (len(scrap), sing["largest_scrap_mm"]), None, pcs + chord_svg(n + 1)))
+    for k in range(drop):
+        tt = (k + 1) / drop
+        holes, pcs = [], []
+        for r, c, d0 in zip(scrap, cen, delay):
+            u = min(1.0, max(0.0, (tt - d0) / 0.25))
+            e = u * u
+            if u > 0:
+                holes.append('<path d="%s" fill="%s" fill-opacity="%.3f"/>' % (path_d(r, True), BG, min(1.0, u * 1.5)))
+            if u < 1:
+                s_ = 1 - 0.25 * e
+                pcs.append('<path d="%s" transform="translate(%.3f %.3f) scale(%.4f) translate(%.3f %.3f)" fill="%s" fill-opacity="%.3f" stroke="%s" stroke-opacity="%.3f" stroke-width="0.35"/>'
+                           % (path_d(r, True), c[0], c[1], s_, -c[0], -c[1], SCRAP, 1 - e, SCRAP_LINE, 1 - e))
+        gone = sum(1 for d0 in delay if tt - d0 >= 0.25)
+        out.append((items, "drop  ·  %d / %d scrap pieces fall through; the parts lift out" % (gone, len(scrap)), None,
+                    "".join(holes) + "".join(pcs) + chord_svg(n + 1, max(0.0, 1 - 2 * tt))))
+    holes = "".join('<path d="%s" fill="%s"/>' % (path_d(r, True), BG) for r in scrap)
+    for k in range(settle):
+        out.append((items, "%d chords, %.0f mm  ·  %d scrap pieces ≤ %.0f mm  ·  the remnant stays whole" % (n, total, len(scrap), sing["largest_scrap_mm"]),
+                    None, holes + rem_svg(ease(min(1.0, (k + 1) / 20)))))
+    return out
+
+
 def render(name, frames, canvas, defs, margin, fps, out, gif_width, stock=None, show_free=False):
     """frames: (items, hud, free) for one trace (defs/stock fixed), or for --chain (job, items, hud, free[, cut t])
     with defs, stock and margin per job."""
@@ -267,7 +345,7 @@ def render(name, frames, canvas, defs, margin, fps, out, gif_width, stock=None, 
                 else:
                     svg_text = canvas.frame(defs[j], items, text, margin[j], stock[j], free if show_free else None)
             else:
-                svg_text = canvas.frame(defs, f[0], f[1], margin, stock, f[2] if show_free else None)
+                svg_text = canvas.frame(defs, f[0], f[1], margin, stock, f[2] if show_free else None, f[3] if len(f) > 3 else "")
             with open(svg, "w") as fh:
                 fh.write(svg_text)
             subprocess.run(["rsvg-convert", "-b", BG, "-o", os.path.join(tmp, "f%05d.png" % k), svg], check=True)
@@ -296,6 +374,7 @@ def main():
     ap.add_argument("--gif-width", type=int, default=900)
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--only", choices=("search", "build"))
+    ap.add_argument("--singulation", metavar="PLACEMENTS", help="placements.json of a --singulate run: render only <out>-singulate (sheet 1)")
     a = ap.parse_args()
     for tool in ("rsvg-convert", "ffmpeg"):
         if not shutil.which(tool):
@@ -323,6 +402,13 @@ def main():
     nsheets = max(f["sheets"] for f in tr["frames"])
     canvas = Canvas(tr["sheet_mm"], nsheets, a.width, hud=56)
     st = tr.get("stock")
+    if a.singulation:
+        sheets = json.load(open(a.singulation))["sheets"]
+        sing = sheets[0].get("singulation")
+        if not sing:
+            sys.exit("%s has no singulation (run fafnest with --singulate)" % a.singulation)
+        render("singulate", singulate_frames(tr, cent, sing), canvas, defs, tr["margin_mm"], a.fps, a.out, a.gif_width, st, False)
+        return
     if a.only in (None, "search"):
         render("search", search_frames(tr, cent, tween=12, hold=6, end_hold=60), canvas, defs, tr["margin_mm"], a.fps, a.out, a.gif_width, st, show_free)
     if a.only in (None, "build"):
