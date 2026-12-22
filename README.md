@@ -42,6 +42,7 @@ pip install ".[fast]"                      # numpy (+ scipy for faster FFTs)
 fafnest examples/lamp/*.svg --sheet 203.2x762 --spacing 0 --time 20 -o nested
 fafnest gear.svg:10 bracket.svg:4 --sheet 24x12 --units in --spacing 0.04 --rotations 8 -o out
 fafnest-gui examples/lamp/*.svg            # or start empty and drop SVGs on the window
+fafnest-gui parts/*.svg --sheet-svg examples/stock/disc.svg   # also --sheet-json, --exclude, --sheets
 ```
 
 ### Stock of any shape
@@ -159,6 +160,8 @@ writes `lamp-search.mp4/.gif` (the best nest morphing between improvements, with
 `lamp-build.mp4/.gif` (the final nest assembled in placement order).
 
 ![GUI](media/gui.png)
+
+![GUI nesting onto an offcut with exclusions](media/gui-stock.png)
 
 ## Limitations
 
