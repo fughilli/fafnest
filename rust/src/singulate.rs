@@ -67,7 +67,7 @@ pub struct Singulation {
     pub unresolved_at: Vec<P>,
     /// outline of the largest piece kept for reuse, if any
     pub remnant: Option<Vec<P>>,
-    /// outline of every scrap piece (mm, stock frame), for previews
+    /// outline of every piece that comes loose, i.e. all but the remnant (mm, stock frame), for previews
     pub scrap: Vec<Vec<P>>,
     /// its area (mm^2)
     pub remnant_area: f64,
@@ -582,10 +582,15 @@ pub fn singulate(stock: &Stock, parts: &[Vec<P>], keep: Option<[f64; 4]>, p: &Pa
             rect_comp[klab[i] as usize] = true;
         }
     }
+    // Only one region is kept for reuse: the open skeleton around the free rectangle or, with no free rectangle,
+    // the largest open region (if it is big enough). Any other open region would come loose as a big piece
+    // wrapped round parts, so it is chorded like the rest of the skeleton.
     let min_cells = p.keep_area / (res * res);
+    let has_rect = in_rect.iter().any(|&b| b);
+    let biggest = (1..=kn as usize).max_by_key(|&l| karea[l]).filter(|&l| karea[l] as f64 >= min_cells);
     for i in 0..w * h {
         let l = klab[i] as usize;
-        keep_m[i] = in_rect[i] || (l != 0 && (karea[l] as f64 >= min_cells || rect_comp[l]));
+        keep_m[i] = in_rect[i] || (l != 0 && if has_rect { rect_comp[l] } else { Some(l) == biggest });
     }
     let to_keep = edt(&keep_m, w, h);
     // skeleton next to parts: the fringe the remnant may not carry (a bare stock corner far from any part is
@@ -768,46 +773,54 @@ pub fn singulate(stock: &Stock, parts: &[Vec<P>], keep: Option<[f64; 4]>, p: &Pa
         }
         x
     }
-    let side_labels = |c: &[P; 2]| -> (u32, u32) {
+    // every piece the chord's cut line touches (along its length and past its ends): dropping the chord joins
+    // all of them, not just the two it was placed between
+    let adj_labels = |c: &[P; 2]| -> Vec<u32> {
         let [a, b] = *c;
         let l = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
-        let n = [-(b[1] - a[1]) / l, (b[0] - a[0]) / l];
-        let off = 1.5 * res + 0.1;
-        let mut tally = [std::collections::HashMap::<u32, u32>::new(), std::collections::HashMap::new()];
-        for t in [0.25, 0.4, 0.5, 0.6, 0.75] {
-            let m = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-            for (k, sg) in [1.0, -1.0].iter().enumerate() {
-                if let Some(i) = ras.cell([m[0] + n[0] * off * sg, m[1] + n[1] * off * sg]) {
-                    if lab[i] != 0 {
-                        *tally[k].entry(lab[i]).or_default() += 1;
+        let (u, n) = ([(b[0] - a[0]) / l, (b[1] - a[1]) / l], [-(b[1] - a[1]) / l, (b[0] - a[0]) / l]);
+        let mut out: Vec<u32> = vec![];
+        let steps = ((l + 4.0 * res) / (0.5 * res)).ceil() as usize;
+        for s in 0..=steps {
+            let t = -2.0 * res + s as f64 * 0.5 * res;
+            for k in -4i32..=4 {
+                let d = k as f64 * 0.5 * res;
+                if let Some(i) = ras.cell([a[0] + u[0] * t + n[0] * d, a[1] + u[1] * t + n[1] * d]) {
+                    if lab[i] != 0 && !out.contains(&lab[i]) {
+                        out.push(lab[i]);
                     }
                 }
             }
         }
-        let top = |m: &std::collections::HashMap<u32, u32>| m.iter().max_by_key(|e| *e.1).map(|e| *e.0).unwrap_or(0);
-        (top(&tally[0]), top(&tally[1]))
+        out
     };
     let mut order: Vec<usize> = (0..chosen.len()).collect();
     order.sort_by(|&x, &y| chosen[y].2.cmp(&chosen[x].2).then(chosen[y].1.total_cmp(&chosen[x].1)));
     let mut kept = vec![true; chosen.len()];
     for &ci in &order {
-        let (sa, sb) = side_labels(&chosen[ci].0);
-        if sa == 0 || sb == 0 {
-            kept[ci] = false;
+        let mut roots: Vec<u32> = vec![];
+        for l in adj_labels(&chosen[ci].0) {
+            let r = find(&mut parent, l);
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        if roots.len() < 2 {
+            kept[ci] = false; // separates nothing
             continue;
         }
-        let (ra, rb) = (find(&mut parent, sa), find(&mut parent, sb));
-        if ra == rb {
-            kept[ci] = false;
-            continue;
+        let mut merged = pcs[roots[0] as usize].clone();
+        for &r in &roots[1..] {
+            let pb = &pcs[r as usize];
+            let mut hp = merged.hull.clone();
+            hp.extend_from_slice(&pb.hull);
+            merged = Piece { n: merged.n + pb.n, k: merged.k + pb.k, fringe: merged.fringe.max(pb.fringe), hull: hull(hp) };
         }
-        let (pa, pb) = (&pcs[ra as usize], &pcs[rb as usize]);
-        let mut hp = pa.hull.clone();
-        hp.extend_from_slice(&pb.hull);
-        let merged = Piece { n: pa.n + pb.n, k: pa.k + pb.k, fringe: pa.fringe.max(pb.fringe), hull: hull(hp) };
         if judge.ok(&merged) {
-            parent[rb as usize] = ra;
-            pcs[ra as usize] = merged;
+            for &r in &roots[1..] {
+                parent[r as usize] = roots[0];
+            }
+            pcs[roots[0] as usize] = merged;
             kept[ci] = false;
         }
     }
@@ -843,49 +856,49 @@ pub fn singulate(stock: &Stock, parts: &[Vec<P>], keep: Option<[f64; 4]>, p: &Pa
         }
     }
     let root_of: Vec<u32> = (0..=ln).map(|l| find(&mut parent, l)).collect();
-    {
-        // scrap outlines, each traced in its own bounding box
-        let mut bb = vec![(usize::MAX, usize::MAX, 0usize, 0usize); ln as usize + 1];
-        for i in 0..w * h {
-            let l = lab[i] as usize;
-            if l == 0 {
-                continue;
-            }
-            let r = root_of[l] as usize;
-            let (x, y) = (i % w, i / w);
-            let b = &mut bb[r];
-            *b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+    // The physical pieces: the skeleton cut by the chords that are kept. (A pruned chord's cells still split `lab`,
+    // so pieces are re-labelled here.) The one holding most of the kept piece's cells is the remnant; every other
+    // one comes loose and is traced for previews.
+    let mut bar2 = Grid::new(h, w);
+    let kept_px: Vec<&[P]> = chord_px.iter().zip(&kept).filter(|(_, k)| **k).map(|(c, _)| c.as_slice()).collect();
+    geom::trace(&kept_px, &mut bar2);
+    let fin: Vec<bool> = (0..w * h).map(|i| skel[i] && !bar2.d[i]).collect();
+    let (flab, fln) = label(&fin, w, h);
+    let mut bb = vec![(usize::MAX, usize::MAX, 0usize, 0usize, 0usize, 0usize); fln as usize + 1];
+    for i in 0..w * h {
+        let l = flab[i] as usize;
+        if l == 0 {
+            continue;
         }
-        for &l in &roots {
-            if pcs[l as usize].k > 0 {
-                continue;
-            }
-            let (x0, y0, x1, y1) = bb[l as usize];
-            if x0 > x1 {
-                continue;
-            }
-            let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
-            let mut m = vec![false; cw * ch];
-            for y in 0..ch {
-                for x in 0..cw {
-                    let ll = lab[(y + y0) * w + x + x0];
-                    m[y * cw + x] = ll != 0 && root_of[ll as usize] == l;
-                }
-            }
-            let ring: Vec<P> = outline(&m, cw, ch).into_iter().map(|q| [o[0] + (q[0] + x0 as f64) * res, o[1] + (q[1] + y0 as f64) * res]).collect();
-            if ring.len() >= 3 {
-                let closed = [ring.clone(), vec![ring[0]]].concat();
-                let mut r = geom::rdp(&closed, res * 0.5);
-                r.pop();
-                out.scrap.push(r);
-            }
+        let (x, y) = (i % w, i / w);
+        let b = &mut bb[l];
+        let inkeep = best_keep.is_some_and(|k| lab[i] != 0 && root_of[lab[i] as usize] == k) as usize;
+        *b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y), b.4 + 1, b.5 + inkeep);
+    }
+    let rem_l = (1..=fln as usize).filter(|&l| bb[l].5 > 0).max_by_key(|&l| bb[l].5);
+    let ring_of = |l: usize| -> Option<Vec<P>> {
+        let (x0, y0, x1, y1, _, _) = bb[l];
+        if x0 > x1 {
+            return None;
+        }
+        let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
+        let m: Vec<bool> = (0..cw * ch).map(|j| flab[(j / cw + y0) * w + j % cw + x0] as usize == l).collect();
+        let ring: Vec<P> = outline(&m, cw, ch).into_iter().map(|q| [o[0] + (q[0] + x0 as f64) * res, o[1] + (q[1] + y0 as f64) * res]).collect();
+        if ring.len() < 3 {
+            return None;
+        }
+        let mut r = geom::rdp(&[ring.clone(), vec![ring[0]]].concat(), res * 0.5);
+        r.pop();
+        Some(r)
+    };
+    for l in 1..=fln as usize {
+        if Some(l) != rem_l {
+            out.scrap.extend(ring_of(l));
         }
     }
-    if let Some(b) = best_keep {
-        let m: Vec<bool> = lab.iter().map(|&l| l != 0 && root_of[l as usize] == b).collect();
-        let ring: Vec<P> = outline(&m, w, h).into_iter().map(|q| [o[0] + q[0] * res, o[1] + q[1] * res]).collect();
-        out.remnant_area = pcs[b as usize].n as f64 * res * res;
-        out.remnant = Some(geom::rdp(&[ring.clone(), vec![ring[0]]].concat(), res * 0.5).split_last().map(|(_, r)| r.to_vec()).unwrap_or(ring));
+    if let Some(l) = rem_l {
+        out.remnant_area = bb[l].4 as f64 * res * res;
+        out.remnant = ring_of(l);
     }
     // travel order: nearest unvisited chord end, starting from the sheet origin
     let mut left: Vec<[P; 2]> = chosen.iter().zip(&kept).filter(|(_, k)| **k).map(|(c, _)| c.0).collect();

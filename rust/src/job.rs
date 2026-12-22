@@ -330,6 +330,11 @@ pub fn part_outlines(pr: &Problem, placed: &[Placed], sheet: u32) -> Vec<Vec<svg
         .collect()
 }
 
+/// A ring as JSON, 0.01 mm.
+fn ring_json(r: &[svg::P]) -> String {
+    format!("[{}]", r.iter().map(|q| format!("[{:.2}, {:.2}]", q[0], q[1])).collect::<Vec<_>>().join(", "))
+}
+
 /// SVG group of singulation chords (cut them after the parts).
 fn chords_svg(s: &singulate::Singulation) -> String {
     let mut g = String::from(" <g id=\"singulation\" inkscape:label=\"singulation: cut after the parts\" fill=\"none\" stroke=\"#00a000\" stroke-width=\"0.1\">\n");
@@ -399,10 +404,12 @@ pub fn export_with(pr: &Problem, best: &Best, out: &str, outline: bool, sing: Op
         let sing_json = match &cut {
             None => String::new(),
             Some(c) => format!(
-                ", \"singulation\": {{\"chords_mm\": [{}], \"length_mm\": {:.1}, \"scrap_pieces\": {}, \"largest_scrap_mm\": {:.1}, \"oversize\": {}, \"unresolved\": {}, \"unresolved_at_mm\": [{}], \"remnant_area_mm2\": {:.0}}}",
+                ", \"singulation\": {{\"chords_mm\": [{}], \"length_mm\": {:.1}, \"scrap_pieces\": {}, \"largest_scrap_mm\": {:.1}, \"oversize\": {}, \"unresolved\": {}, \"unresolved_at_mm\": [{}], \"remnant_area_mm2\": {:.0}, \"remnant_mm\": {}, \"scrap_mm\": [{}]}}",
                 c.chords.iter().map(|[a, b]| format!("[[{:.4}, {:.4}], [{:.4}, {:.4}]]", a[0], a[1], b[0], b[1])).collect::<Vec<_>>().join(", "),
                 c.length, c.pieces, c.largest_scrap, c.oversize, c.unresolved,
-                c.unresolved_at.iter().map(|q| format!("[{:.1}, {:.1}]", q[0], q[1])).collect::<Vec<_>>().join(", "), c.remnant_area
+                c.unresolved_at.iter().map(|q| format!("[{:.1}, {:.1}]", q[0], q[1])).collect::<Vec<_>>().join(", "), c.remnant_area,
+                c.remnant.as_deref().map(ring_json).unwrap_or_else(|| "null".into()),
+                c.scrap.iter().map(|r| ring_json(r)).collect::<Vec<_>>().join(", ")
             ),
         };
         let _ = write!(
