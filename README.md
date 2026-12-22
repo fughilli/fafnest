@@ -105,6 +105,32 @@ both objectives fit the same five lamp kits in five successive jobs on a 48 × 2
 after the second job the remnant objective leaves a 201 × 168 mm rectangle (338 cm²) where shortest-strip
 leaves a 594 × 48 mm strip (285 cm²).
 
+### Letting the drop sheet fall apart (singulation)
+
+Curvy, notched parts hook into the skeleton that is left around them, so the sheet comes off the bed in one
+tangled piece and has to be picked apart. `--singulate` adds short relief cuts ("chords") across the skeleton so
+that, once everything is cut, it drops out as small pieces instead:
+
+```sh
+fafnest examples/lamp/*.svg --sheet-svg examples/stock/plywood-offcut.svg --sheets 1 --objective remnant --singulate -o job
+```
+
+- Chords are placed at the skeleton's corners and **inflection points** (notch mouths, the necks between curves),
+  then wherever else a piece is still too big. Each runs straight across a web of skeleton, part edge to part edge
+  or out past the stock edge, and is never longer than `--chord-max`. Chords never cross a part or each other.
+- It **works with the remnant**: the largest free rectangle and the wide, open regions of skeleton around it
+  (anything a disc of `--keep-radius` fits through) are kept for reuse and never chorded. The remnant outline in
+  `remnant-N.json` becomes that one piece, so the next job nests into what you actually kept.
+- Then it removes every chord it can: a chord stays only if, without it, a piece would be wider than
+  `--scrap-max` or would wrap round a part (more than `--hook` of its convex hull covered by parts).
+- The chords go in the sheet SVG as a separate green group (`id="singulation"`), in a short travel order. **Cut
+  them after the parts.** `placements.json` reports them per sheet (`singulation`: chords, length, number and size
+  of the scrap pieces, and any piece still hooked round a part, with its position).
+
+On the offcut example above, 204 chords (1.7 m of cutting) split the skeleton into 274 pieces at most 60 mm
+across, with the 970 cm² remnant left whole. `rust/examples/singulate_nest.rs` (from `rust/`: `cargo run --release --example
+singulate_nest -- job/placements.json`) singulates a nest that already exists.
+
 Each input SVG is one rigid part; `part.svg:N` places N copies. Output: `sheet-1.svg`, `sheet-2.svg`, ... plus
 `placements.json` (part, copy, sheet, rotation, and the 2×3 matrix applied to it, in mm). Units come from the
 SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--user-unit`).
@@ -124,6 +150,10 @@ SVG's `width`/`height` and `viewBox` (unitless = 96 dpi px; override with `--use
 | `--objective length\|remnant` | length | shortest strip, or the largest free rectangle left over (for reuse; Rust only) |
 | `--fill-from EDGE` | top (auto with remnant) | edge to pack against: top, left, bottom, right, or auto (best of four; Rust only) |
 | `--part-angles N` | 0 (off) | let the search give individual parts any of N evenly spaced angles (Rust only) |
+| `--singulate` | off | add relief chords so the drop sheet falls apart; cut them after the parts (Rust only) |
+| `--scrap-max` / `--chord-max` | 60 / 40 mm | largest scrap piece; longest chord |
+| `--keep-radius` | 15 mm | skeleton regions a disc this size fits through are kept for reuse, not chorded |
+| `--hook` | 0.3 | a scrap piece whose convex hull is more than this fraction parts counts as hooked |
 | `--holes` | off | let small parts nest inside other parts' holes |
 | `--time` | 10 s | search budget |
 | `--cpu` / `--gpu-only` | hybrid | pick the engine |

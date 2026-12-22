@@ -7,6 +7,7 @@ pub mod gpu;
 pub mod job;
 pub mod json;
 pub mod nest;
+pub mod singulate;
 pub mod stock;
 pub mod svg;
 pub mod tree;

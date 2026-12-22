@@ -80,6 +80,24 @@ struct Args {
     /// Draw the sheet outline and exclusions in the output (do not cut them!)
     #[arg(long)]
     outline: bool,
+    /// Singulate the drop sheet: add cuts ("chords", made after the parts) across the skeleton at the parts'
+    /// inflection points and corners so it falls apart into small pieces that don't hook the parts; the reusable
+    /// remnant is left whole (Rust only)
+    #[arg(long)]
+    singulate: bool,
+    /// With --singulate: largest scrap piece, across (mm)
+    #[arg(long, default_value_t = 60.0, value_name = "MM")]
+    scrap_max: f64,
+    /// With --singulate: longest chord (mm)
+    #[arg(long, default_value_t = 40.0, value_name = "MM")]
+    chord_max: f64,
+    /// With --singulate: free regions where a disc of this radius fits (and the free rectangle) are kept for reuse
+    #[arg(long, default_value_t = 15.0, value_name = "MM")]
+    keep_radius: f64,
+    /// With --singulate: a scrap piece whose convex hull covers parts by more than this fraction of its own area
+    /// counts as hooked round them and is cut further
+    #[arg(long, default_value_t = 0.3, value_name = "FRACTION")]
+    hook: f64,
     /// Use only the CPU (all cores)
     #[arg(long, conflicts_with = "gpu_only")]
     cpu: bool,
@@ -310,7 +328,17 @@ fn run(a: Args) -> Result<(), String> {
         t.finish(path)?;
         say!("trace: {path}");
     }
-    for line in job::export(&pr, &best, &a.out, a.outline)? {
+    let sing = a.singulate.then(|| fafnest::singulate::Params {
+        res: (a.spacing * u / 4.0).clamp(0.05, 0.25),
+        scrap_max: a.scrap_max,
+        chord_max: a.chord_max,
+        keep_radius: a.keep_radius,
+        hook: a.hook,
+        keep_area: (2.0 * a.keep_radius).powi(2) * 2.5,
+        keep_fringe: a.keep_radius,
+        ..Default::default()
+    });
+    for line in job::export_with(&pr, &best, &a.out, a.outline, sing.as_ref())? {
         say!("{line}");
     }
     if json {
